@@ -127,8 +127,13 @@ class KtorServer(
                     settings.isNpuEnabled = params["is_npu_enabled"] == "on"
                     settings.autoStartOnBoot = params["auto_start_on_boot"] == "on"
                     settings.serverApiKey = params["server_api_key"] ?: ""
+                    
+                    val maxKv = params["max_kv_tokens"]?.toIntOrNull()
+                    if (maxKv != null && maxKv > 0) {
+                        settings.maxKvTokens = maxKv
+                    }
 
-                    LogBuffer.info(TAG, "Settings saved (GPU=${settings.isGpuEnabled}, NPU=${settings.isNpuEnabled}, AutoBoot=${settings.autoStartOnBoot})")
+                    LogBuffer.info(TAG, "Settings saved (GPU=${settings.isGpuEnabled}, KV=${settings.maxKvTokens})")
                     call.respondText("<script>window.location.href='/admin';</script>", ContentType.Text.Html)
                 }
 
@@ -240,9 +245,33 @@ class KtorServer(
                         val request = call.receive<ChatCompletionRequest>()
                         LogBuffer.info(TAG, "Inference request: model=${request.model}, messages=${request.messages.size}, stream=${request.stream}")
 
+                        // HELPER FOR AUTO-LOADING
+                        val loadRequestedModel = suspend {
+                            val requestedModel = request.model
+                            if (requestedModel != liteRTEngine.currentModelName && requestedModel.isNotEmpty()) {
+                                val modelFile = File(modelsDir, requestedModel)
+                                if (modelFile.exists()) {
+                                    LogBuffer.info(TAG, "API auto-loading model: $requestedModel")
+                                    liteRTEngine.unload()
+                                    val loaded = liteRTEngine.loadModel(modelFile, null, settings.isGpuEnabled, settings.isNpuEnabled)
+                                    if (loaded) {
+                                        liteRTEngine.currentModelName = requestedModel
+                                        settings.lastLoadedModel = requestedModel
+                                        null // Success
+                                    } else {
+                                        LogBuffer.error(TAG, "API failed to load model: $requestedModel")
+                                        "Failed to load model $requestedModel"
+                                    }
+                                } else {
+                                    LogBuffer.error(TAG, "API requested unknown model: $requestedModel")
+                                    "Model '$requestedModel' not found on server"
+                                }
+                            } else null
+                        }
+
                         // NORMAL INFERENCE (Local)
                         val finalMessages = request.messages
-                        val prompt = buildPrompt(finalMessages)
+                        val prompt = buildPrompt(request.model, finalMessages)
                         LogBuffer.info(TAG, "Prompt built: ${prompt.length} chars, ${finalMessages.size} messages")
 
                         if (request.stream == true) {
@@ -259,6 +288,30 @@ class KtorServer(
                                 write("data: ${Json.encodeToString(initialChunk)}\n\n")
                                 flush()
 
+                                // KEEP-ALIVE PING (Prevent client timeout during long prefill or load)
+                                val pingJob = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.IO).launch {
+                                    while (isActive) {
+                                        kotlinx.coroutines.delay(5000)
+                                        try {
+                                            write(":\n\n") // SSE comment
+                                            flush()
+                                        } catch (e: Exception) {
+                                            break
+                                        }
+                                    }
+                                }
+
+                                try {
+
+                                val error = loadRequestedModel()
+                                if (error != null) {
+                                    val errChunk = ChatCompletionChunk(id = responseId, created = createdTime, model = request.model, choices = listOf(ChunkChoice(index = 0, delta = Delta(content = "\n[Error: $error]"))))
+                                    write("data: ${Json.encodeToString(errChunk)}\n\n")
+                                    write("data: [DONE]\n\n")
+                                    flush()
+                                    return@respondTextWriter
+                                }
+
                                 val flow = liteRTEngine.generateResponseStream(prompt)
                                 var tokenCount = 0
                                 val startTime = System.currentTimeMillis()
@@ -274,18 +327,26 @@ class KtorServer(
                                 val tps = if (durationMs > 0) String.format(java.util.Locale.US, "%.1f", (tokenCount * 1000.0) / durationMs) else "0.0"
                                 LogBuffer.info(TAG, "Benchmark: $tokenCount tokens in ${durationMs}ms ($tps tokens/sec)")
 
-                                val finalChunk = ChatCompletionChunk(
-                                    id = responseId,
-                                    created = createdTime,
-                                    model = request.model,
-                                    choices = listOf(ChunkChoice(index = 0, delta = Delta(), finish_reason = "stop")),
-                                    usage = Usage(prompt_tokens = 0, completion_tokens = tokenCount, total_tokens = tokenCount)
-                                )
-                                write("data: ${Json.encodeToString(finalChunk)}\n\n")
-                                write("data: [DONE]\n\n")
-                                flush()
+                                    val finalChunk = ChatCompletionChunk(
+                                        id = responseId,
+                                        created = createdTime,
+                                        model = request.model,
+                                        choices = listOf(ChunkChoice(index = 0, delta = Delta(), finish_reason = "stop"))
+                                    )
+                                    write("data: ${Json.encodeToString(finalChunk)}\n\n")
+                                    write("data: [DONE]\n\n")
+                                    flush()
+                                } finally {
+                                    pingJob.cancel()
+                                }
                             }
                         } else {
+                            val error = loadRequestedModel()
+                            if (error != null) {
+                                call.respond(HttpStatusCode.BadRequest, """{"error":"$error"}""")
+                                return@post
+                            }
+                            
                             val startTime = System.currentTimeMillis()
                             val responseText = liteRTEngine.generateResponse(prompt)
                             val durationMs = System.currentTimeMillis() - startTime
@@ -334,8 +395,9 @@ class KtorServer(
         )
     }
 
-    private fun buildPrompt(messages: List<Message>): String {
+    private fun buildPrompt(modelName: String, messages: List<Message>): String {
         val builder = StringBuilder()
+        // Format standard (Gemma)
         for (msg in messages) {
             val content = msg.content ?: continue
             when (msg.role) {
@@ -461,6 +523,8 @@ input[type="checkbox"]{margin-right:6px}
             <div>
                 <label>Server API Key (Bearer token)</label>
                 <input type="password" name="server_api_key" value="${settings.serverApiKey}" placeholder="Leave empty = no auth">
+                <label>Max KV Cache Tokens (Reduce if OOM/Crashes)</label>
+                <input type="number" name="max_kv_tokens" value="${settings.maxKvTokens}" placeholder="8192" style="width:100%;padding:7px;background:#374151;border:1px solid #4b5563;border-radius:4px;color:#f3f4f6;font-size:13px">
             </div>
         </div>
         <br>
@@ -589,9 +653,16 @@ h1{font-family:-apple-system,sans-serif;color:#f3f4f6;margin-bottom:8px;font-siz
 $logsHtml
 </div>
 <script>
+var cb=document.getElementById('autoRefresh');
 var timer;
-document.getElementById('autoRefresh').addEventListener('change',function(){
-    if(this.checked){timer=setInterval(function(){location.reload();},5000);}
+function startTimer(){timer=setInterval(function(){location.reload();},5000);}
+if(sessionStorage.getItem('autoRefresh')==='true'){
+    cb.checked=true;
+    startTimer();
+}
+cb.addEventListener('change',function(){
+    sessionStorage.setItem('autoRefresh',this.checked);
+    if(this.checked){startTimer();}
     else{clearInterval(timer);}
 });
 </script>

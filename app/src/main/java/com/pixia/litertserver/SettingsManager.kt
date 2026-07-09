@@ -14,6 +14,10 @@ class SettingsManager(context: Context) {
         get() = prefs.getBoolean("is_npu_enabled", false)
         set(value) = prefs.edit().putBoolean("is_npu_enabled", value).apply()
 
+    var maxKvTokens: Int
+        get() = prefs.getInt("max_kv_tokens", 8192)
+        set(value) = prefs.edit().putInt("max_kv_tokens", value).apply()
+
     // --- Boot & Auto-load ---
     var autoStartOnBoot: Boolean
         get() = prefs.getBoolean("auto_start_on_boot", true)

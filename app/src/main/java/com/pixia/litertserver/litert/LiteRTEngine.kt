@@ -9,6 +9,7 @@ import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.callbackFlow
 import kotlinx.coroutines.flow.collect
+import kotlinx.coroutines.flow.takeWhile
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.withContext
@@ -58,10 +59,13 @@ class LiteRTEngine(private val context: Context) {
             Log.i(TAG, "Selected backend: $backend")
             LogBuffer.info(TAG, "Backend: $backend")
 
+            val settings = com.pixia.litertserver.SettingsManager(context)
+            val maxTokens = settings.maxKvTokens
+
             val options = EngineConfig(
                 modelPath = modelFile.absolutePath,
                 backend = backend,
-                maxNumTokens = 8192
+                maxNumTokens = maxTokens
             )
             
             activeLoraFile = loraFile
@@ -120,29 +124,51 @@ class LiteRTEngine(private val context: Context) {
                     }
 
                     // Timeout global de 5 minutes par inference
-                    withTimeout(300_000L) {
-                        conversation.sendMessageAsync(prompt).collect { chunk ->
-                            val textChunk = chunk.toString()
-
-                            // Clean extraction of the "Message(content=...)" wrapper from SDK
+                    val completion = kotlinx.coroutines.CompletableDeferred<Unit>()
+                    val callback = object : com.google.ai.edge.litertlm.MessageCallback {
+                        override fun onMessage(message: com.google.ai.edge.litertlm.Message) {
+                            val textChunk = message.toString()
                             val unwrapped = if (textChunk.startsWith("Message(") && textChunk.endsWith(")")) {
                                 textChunk.removePrefix("Message(content=").removeSuffix(")")
                             } else {
                                 textChunk.substringAfter("content=", textChunk)
                             }
-                            
+                            val isEnd = unwrapped.contains("<end_of_turn>") || 
+                                        unwrapped.contains("<eos>") || 
+                                        unwrapped.contains("<|im_end|>") || 
+                                        unwrapped.contains("<|end|>") || 
+                                        unwrapped.contains("<|eot_id|>")
+
                             val cleanedText = unwrapped
                                 .replace("<end_of_turn>", "")
                                 .replace("<eos>", "")
-
-                            // isNotEmpty (NOT isNotBlank) to preserve spaces and line breaks!
-                            if (cleanedText.isNotEmpty() && textChunk != "<end_of_turn>") {
+                                .replace("<|im_end|>", "")
+                                .replace("<|end|>", "")
+                                .replace("<|eot_id|>", "")
+                                
+                            if (cleanedText.isNotEmpty()) {
                                 trySend(cleanedText)
                             }
+
+                            if (isEnd) {
+                                cancelActiveInference?.invoke()
+                                completion.complete(Unit)
+                            }
+                        }
+
+                        override fun onDone() {
+                            completion.complete(Unit)
+                        }
+
+                        override fun onError(throwable: Throwable) {
+                            completion.completeExceptionally(throwable)
                         }
                     }
 
-                    kotlinx.coroutines.delay(100)
+                    withTimeout(300_000L) {
+                        conversation.sendMessageAsync(prompt, callback)
+                        completion.await() // Suspends safely until JNI callback finishes
+                    }
                     close()
                 } catch (e: Exception) {
                     if (e is kotlinx.coroutines.CancellationException || (e.cause is java.io.IOException && e.cause?.message?.contains("Broken pipe") == true)) {

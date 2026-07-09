@@ -3,6 +3,8 @@
 > **⚠️ Disclaimer (Vibe Coder Edition):**  
 > This project does not claim to be "professional" or ready for enterprise production! It is above all a "home project" created out of pure passion for AI, coded "on the vibe" (vibe coder) to have fun with local LLMs on Android. If the code isn't perfectly academic, that's normal—it's made with love! ❤️
 
+> **Note:** This API server is primarily developed, tested, and optimized for the **Gemma** model family (Gemma 2B, 4B, etc.) in `.litertlm` or `.tflite` format. While other models may theoretically load, the internal prompt formatting and memory management are specifically tailored for Gemma.
+
 LiteRT API Server is a powerful Android-based server that exposes **Google's LiteRT (formerly TensorFlow Lite / MediaPipe)** as a high-performance, local REST API. 
 
 Built in Kotlin with **Ktor**, this application turns any compatible Android device (Phone, Tablet, or TV Box) into an autonomous AI server running Large Language Models (LLMs) like Gemma entirely on-device (Edge AI).

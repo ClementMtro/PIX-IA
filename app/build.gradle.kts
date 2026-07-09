@@ -76,5 +76,9 @@ dependencies {
     implementation("org.jetbrains.kotlinx:kotlinx-serialization-json:1.6.3")
 
     // LiteRT-LM (Remplace MediaPipe GenAI pour les LLMs)
-    implementation("com.google.ai.edge.litertlm:litertlm-android:latest.release")
+    implementation("com.google.ai.edge.litertlm:litertlm-android:0.14.0")
+
+    // FORCE Coroutines 1.8.1 to resolve the -Xjvm-default=all JNI conflict with LiteRT
+    implementation("org.jetbrains.kotlinx:kotlinx-coroutines-core:1.8.1!!")
+    implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.1!!")
 }
