@@ -103,14 +103,12 @@ class KtorServer(
             routing {
                 val modelsDir = File(context.filesDir, "models")
                 if (!modelsDir.exists()) modelsDir.mkdirs()
-                val lorasDir = File(context.filesDir, "loras")
-                if (!lorasDir.exists()) lorasDir.mkdirs()
 
                 // ============================================================
                 // ADMIN WEB UI
                 // ============================================================
                 get("/admin") {
-                    call.respondText(buildAdminHtml(modelsDir, lorasDir), ContentType.Text.Html)
+                    call.respondText(buildAdminHtml(modelsDir), ContentType.Text.Html)
                 }
 
                 get("/admin/logs") {
@@ -134,53 +132,33 @@ class KtorServer(
                     call.respondText("<script>window.location.href='/admin';</script>", ContentType.Text.Html)
                 }
 
-                post("/admin/upload") {
-                    val multipart = call.receiveMultipart()
-                    multipart.forEachPart { part ->
-                        if (part is PartData.FileItem) {
-                            val fileName = part.originalFileName ?: "model.litertlm"
-                            val file = File(modelsDir, fileName)
-                            part.streamProvider().use { input ->
-                                file.outputStream().buffered().use { output ->
-                                    input.copyTo(output)
-                                }
+                post("/admin/upload_raw") {
+                    val fileName = call.request.queryParameters["filename"] ?: "model.litertlm"
+                    val file = File(modelsDir, fileName)
+                    withContext(Dispatchers.IO) {
+                        val channel = call.receiveChannel()
+                        file.outputStream().buffered().use { output ->
+                            val buffer = ByteArray(8192)
+                            while (!channel.isClosedForRead) {
+                                val read = channel.readAvailable(buffer, 0, buffer.size)
+                                if (read <= 0) break
+                                output.write(buffer, 0, read)
                             }
-                            LogBuffer.info(TAG, "Model uploaded: $fileName (${file.length() / (1024*1024)} MB)")
                         }
-                        part.dispose()
                     }
-                    call.respondText("Upload OK", ContentType.Text.Plain)
-                }
-
-                post("/admin/upload_lora") {
-                    val multipart = call.receiveMultipart()
-                    multipart.forEachPart { part ->
-                        if (part is PartData.FileItem) {
-                            val fileName = part.originalFileName ?: "lora.tflite"
-                            val file = File(lorasDir, fileName)
-                            part.streamProvider().use { input ->
-                                file.outputStream().buffered().use { output ->
-                                    input.copyTo(output)
-                                }
-                            }
-                            LogBuffer.info(TAG, "LoRA uploaded: $fileName")
-                        }
-                        part.dispose()
-                    }
+                    LogBuffer.info(TAG, "Model uploaded: $fileName (${file.length() / (1024*1024)} MB)")
                     call.respondText("Upload OK", ContentType.Text.Plain)
                 }
 
                 post("/admin/load_model") {
                     val params = call.receiveParameters()
                     val modelName = params["model_name"]
-                    val loraName = params["lora_name"]
                     if (modelName != null) {
                         val file = File(modelsDir, modelName)
-                        val loraFile = if (!loraName.isNullOrEmpty() && loraName != "none") File(lorasDir, loraName) else null
                         if (file.exists()) {
-                            LogBuffer.info(TAG, "Loading model: $modelName" + if (loraFile != null) " with LoRA $loraName" else "")
+                            LogBuffer.info(TAG, "Loading model: $modelName")
                             liteRTEngine.unload()
-                            liteRTEngine.loadModel(file, loraFile, settings.isGpuEnabled, settings.isNpuEnabled)
+                            liteRTEngine.loadModel(file, null, settings.isGpuEnabled, settings.isNpuEnabled)
                             liteRTEngine.currentModelName = modelName
                             settings.lastLoadedModel = modelName
                         }
@@ -375,19 +353,9 @@ class KtorServer(
     // HTML Builders
     // ============================================================
 
-    private fun buildAdminHtml(modelsDir: File, lorasDir: File): String {
+    private fun buildAdminHtml(modelsDir: File): String {
         val currentModel = liteRTEngine.currentModelName
         val isBusy = liteRTEngine.isBusy
-
-        val availableLoras = lorasDir.listFiles { _, name -> name.endsWith(".tflite") || name.endsWith(".litertlm") }
-            ?.sortedBy { it.name }
-            ?.joinToString("") { "<option value='${it.name}'>${it.name}</option>" } ?: ""
-            
-        val loraSelectHtml = if (availableLoras.isNotEmpty()) {
-            "<select name='lora_name' style='padding:4px;border-radius:4px;background:#374151;color:#f3f4f6;border:1px solid #4b5563;margin-right:6px;'><option value='none'>No LoRA</option>$availableLoras</select>"
-        } else {
-            "<input type='hidden' name='lora_name' value='none'>"
-        }
 
         val localModels = modelsDir.listFiles { _, name -> name.endsWith(".tflite") || name.endsWith(".litertlm") }
             ?.sortedBy { it.name }
@@ -398,7 +366,7 @@ class KtorServer(
                 val actionBtn = if (isLoaded) {
                     "<form method='POST' action='/admin/unload_model'><button type='submit' class='btn btn-warning btn-sm'>Unload</button></form>"
                 } else {
-                    "<form method='POST' action='/admin/load_model'><input type='hidden' name='model_name' value='${file.name}'>$loraSelectHtml<button type='submit' class='btn btn-primary btn-sm'>Load</button></form>"
+                    "<form method='POST' action='/admin/load_model'><input type='hidden' name='model_name' value='${file.name}'><button type='submit' class='btn btn-primary btn-sm'>Load</button></form>"
                 }
                 """
                 <div class='model-item'>
@@ -425,7 +393,7 @@ class KtorServer(
 <!DOCTYPE html>
 <html>
 <head>
-<title>LiteRT Server</title>
+<title>Pix-IA</title>
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <style>
 *{box-sizing:border-box;margin:0;padding:0}
@@ -463,7 +431,7 @@ input[type="checkbox"]{margin-right:6px}
 </style>
 </head>
 <body>
-<h1>LiteRT Server</h1>
+<h1>Pix-IA</h1>
 <div class="nav">
     <a href="/admin">Admin</a>
     <a href="/admin/logs">Logs</a>
@@ -515,18 +483,6 @@ input[type="checkbox"]{margin-right:6px}
         <p id="uploadStatus" class="text-muted"></p>
     </div>
 </div>
-
-<div class="card">
-    <h2>Import a LoRA adapter</h2>
-    <p class="text-muted">Upload a LoRA (.tflite / .litertlm)</p>
-    <input type="file" id="lora_file" accept=".tflite,.litertlm" style="margin:8px 0"><br>
-    <button id="uploadLoraBtn" onclick="uploadLora()" class="btn btn-secondary">Upload LoRA</button>
-    <div id="uploadLoraProgress" style="display:none">
-        <div class="progress-bar"><div id="uploadLoraBar" class="progress-fill">0%</div></div>
-        <p id="uploadLoraStatus" class="text-muted"></p>
-    </div>
-</div>
-
 <div class="card">
     <h2>Service</h2>
     <form method="POST" action="/admin/restart" onsubmit="return confirm('Restart the service?');">
@@ -535,36 +491,13 @@ input[type="checkbox"]{margin-right:6px}
 </div>
 
 <script>
-function uploadLora(){
-    var fi=document.getElementById('lora_file');
-    if(fi.files.length===0){alert('Select a file.');return;}
-    var fd=new FormData();fd.append('lora_file',fi.files[0]);
-    var xhr=new XMLHttpRequest();
-    xhr.open('POST','/admin/upload_lora',true);
-    document.getElementById('uploadLoraProgress').style.display='block';
-    document.getElementById('uploadLoraBtn').disabled=true;
-    xhr.upload.addEventListener('progress',function(e){
-        if(e.lengthComputable){
-            var p=Math.round((e.loaded/e.total)*100);
-            document.getElementById('uploadLoraBar').style.width=p+'%';
-            document.getElementById('uploadLoraBar').innerHTML=p+'%';
-            document.getElementById('uploadLoraStatus').innerHTML=(e.loaded/(1024*1024)).toFixed(1)+' MB / '+(e.total/(1024*1024)).toFixed(1)+' MB';
-        }
-    });
-    xhr.addEventListener('load',function(){
-        if(xhr.status==200){document.getElementById('uploadLoraStatus').innerHTML='Upload complete.';setTimeout(function(){location.reload();},1500);}
-        else{document.getElementById('uploadLoraStatus').innerHTML='Upload error.';document.getElementById('uploadLoraBtn').disabled=false;}
-    });
-    xhr.addEventListener('error',function(){document.getElementById('uploadLoraStatus').innerHTML='Network error.';document.getElementById('uploadLoraBtn').disabled=false;});
-    xhr.send(fd);
-}
-
 function uploadModel(){
     var fi=document.getElementById('model_file');
     if(fi.files.length===0){alert('Select a file.');return;}
-    var fd=new FormData();fd.append('model_file',fi.files[0]);
+    var file=fi.files[0];
     var xhr=new XMLHttpRequest();
-    xhr.open('POST','/admin/upload',true);
+    xhr.open('POST','/admin/upload_raw?filename='+encodeURIComponent(file.name),true);
+    xhr.setRequestHeader('Content-Type','application/octet-stream');
     document.getElementById('uploadProgress').style.display='block';
     document.getElementById('uploadBtn').disabled=true;
     xhr.upload.addEventListener('progress',function(e){
@@ -580,7 +513,7 @@ function uploadModel(){
         else{document.getElementById('uploadStatus').innerHTML='Upload error.';document.getElementById('uploadBtn').disabled=false;}
     });
     xhr.addEventListener('error',function(){document.getElementById('uploadStatus').innerHTML='Network error.';document.getElementById('uploadBtn').disabled=false;});
-    xhr.send(fd);
+    xhr.send(file);
 }
 function pollMetrics() {
     fetch('/admin/metrics').then(r=>r.json()).then(d=>{

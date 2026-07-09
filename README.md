@@ -1,7 +1,7 @@
 # 🚀 LiteRT API Server
 
 > **⚠️ Disclaimer (Vibe Coder Edition):**  
-> Ce projet n'a pas la prétention d'être "pro" ou prêt pour une production d'entreprise ! C'est avant tout un projet "maison" (home project) créé par pure passion pour l'IA, codé "à la vibe" (vibe coder) pour s'amuser avec des LLMs en local sur Android. Si le code n'est pas académique, c'est normal, c'est fait avec le cœur ! ❤️
+> This project does not claim to be "professional" or ready for enterprise production! It is above all a "home project" created out of pure passion for AI, coded "on the vibe" (vibe coder) to have fun with local LLMs on Android. If the code isn't perfectly academic, that's normal—it's made with love! ❤️
 
 LiteRT API Server is a powerful Android-based server that exposes **Google's LiteRT (formerly TensorFlow Lite / MediaPipe)** as a high-performance, local REST API. 
 
@@ -12,7 +12,6 @@ Built in Kotlin with **Ktor**, this application turns any compatible Android dev
 ## ✨ Features
 
 - **🧠 Local LLM Inference:** Run `.tflite` / `.litertlm` models directly on the device using the CPU, GPU, or NPU.
-- **🔌 LoRA Adapters Support:** Dynamically load and swap LoRA adapters to change the AI's behavior without reloading the massive base model.
 - **🌐 REST API:** Exposes OpenAI-compatible `/v1/chat/completions` endpoints.
 - **🛠️ Built-in Web Admin Panel:** Manage models, upload `.tflite` files directly from your browser, and monitor hardware metrics.
 - **📊 Real-time Monitoring:** Tracks RAM usage and device temperature to prevent thermal throttling.
@@ -23,12 +22,11 @@ Built in Kotlin with **Ktor**, this application turns any compatible Android dev
 
 ## 📸 Web Administration Panel
 
-The server runs a local web interface accessible via browser on your network (e.g., `http://<ANDROID_IP>:8080/admin`).
+The server runs a local web interface accessible via browser on your network (e.g., `http://<ANDROID_IP>:3000/admin`).
 From the dashboard, you can:
 1. Upload Base Models (`.tflite`).
-2. Upload LoRA Adapters.
-3. Manage active inferences.
-4. Restart the background service.
+2. Manage active inferences.
+3. Restart the background service.
 
 ---
 
@@ -77,5 +75,18 @@ curl -X POST http://<ANDROID_IP>:3000/v1/chat/completions \
 
 ---
 
+## 🔒 Security Notice
+
+This application is designed as a **Homelab / Hobby project** to be run on a trusted local network. 
+
+**Important:** The Web Administration Panel (`/admin`) is **not authenticated**. Anyone on your local network can access it, upload models, or restart the service. 
+
+If you plan to expose this API Server to the public internet or an untrusted network, **DO NOT** expose port `3000` directly. It is highly recommended to place the application behind a secure reverse proxy (like **Nginx**, **Caddy**, or **Traefik**), configure SSL/TLS, and add Basic Authentication (or Authelia) to protect the `/admin` routes.
+
+---
+
 ## 📜 License
 This project is licensed under the MIT License.
+
+---
+*Made with ❤️ by Clement Monteiro*
