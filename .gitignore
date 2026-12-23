@@ -1,26 +1,25 @@
 *.iml
-.gradle
-/local.properties
-/.idea/caches/build_file_checksums.ser
-/.idea/workspace.xml
-/.idea/libraries
+.gradle/
+.idea/
+.kotlin/
 .DS_Store
-/build
-/captures
+build/
+captures/
 .externalNativeBuild
 .cxx
 local.properties
-app/build/
+*.apk
+
+# Models
 models/
+*.tflite
+*.litertlm
 
 # Python and Training
 lora_trainer/
 .venv/
 __pycache__/
-*.tflite
-*.litertlm
 scratch/
 
 # Personal Scripts
 *.ps1
-

@@ -4,10 +4,11 @@ import kotlinx.serialization.Serializable
 
 @Serializable
 data class ChatCompletionRequest(
-    val model: String,
+    val model: String = "",
     val messages: List<Message>,
     val temperature: Float? = null,
     val top_p: Float? = null,
+    val top_k: Int? = null,
     val max_tokens: Int? = null,
     val stream: Boolean? = false,
     val tools: List<Tool>? = null

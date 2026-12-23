@@ -4,33 +4,43 @@ import android.content.Context
 import android.util.Log
 import com.google.ai.edge.litertlm.*
 import com.pixia.litertserver.LogBuffer
+import com.pixia.litertserver.SettingsManager
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.channels.awaitClose
+import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.channels.Channel.Factory.UNLIMITED
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
-import kotlinx.coroutines.flow.callbackFlow
-import kotlinx.coroutines.flow.collect
-import kotlinx.coroutines.flow.takeWhile
-import kotlinx.coroutines.launch
+import kotlinx.coroutines.flow.buffer
+import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
-import kotlinx.coroutines.withTimeoutOrNull
 import java.io.File
 
 class LiteRTEngine(private val context: Context) {
 
-    private var engine: Engine? = null
-    var currentModelName: String = ""
-    private var activeLoraFile: File? = null
     private val TAG = "LiteRTEngine"
-    private val inferenceMutex = Mutex()
+    private val settings = SettingsManager(context)
+
+    // Guards the native engine: closing or replacing it during an inference crashes the process.
+    private val engineMutex = Mutex()
+    private var engine: Engine? = null
+    private var activeLoraFile: File? = null
+
+    @Volatile
+    var currentModelName: String = ""
+        private set
 
     @Volatile
     var isBusy: Boolean = false
         private set
 
     @Volatile
-    private var cancelActiveInference: (() -> Unit)? = null
+    private var activeConversation: Conversation? = null
 
     init {
         try {
@@ -44,186 +54,119 @@ class LiteRTEngine(private val context: Context) {
     }
 
     /**
-     * Loads the .litertlm model via the new official LiteRT-LM API (Edge Gallery)
+     * Loads the .litertlm model, replacing the current one once any running inference is done.
+     * No-op if this exact model is already loaded.
      */
-    suspend fun loadModel(modelFile: File, loraFile: File? = null, useGpu: Boolean = true, useNpu: Boolean = false): Boolean = withContext(Dispatchers.IO) {
-        try {
-            Log.i(TAG, "Loading LLM model via LiteRT-LM: ${modelFile.absolutePath}")
-            LogBuffer.info(TAG, "Loading model: ${modelFile.name}")
-            
-            val backend = when {
-                useNpu -> Backend.NPU()
-                useGpu -> Backend.GPU()
-                else -> Backend.CPU()
+    suspend fun loadModel(modelFile: File, loraFile: File? = null): Boolean = withContext(Dispatchers.IO) {
+        engineMutex.withLock {
+            if (engine != null && currentModelName == modelFile.name && activeLoraFile == loraFile) return@withLock true
+            closeEngine()
+            try {
+                LogBuffer.info(TAG, "Loading model: ${modelFile.name}")
+
+                val backend = when {
+                    settings.isNpuEnabled -> Backend.NPU(context.applicationInfo.nativeLibraryDir)
+                    settings.isGpuEnabled -> Backend.GPU()
+                    else -> Backend.CPU()
+                }
+                LogBuffer.info(TAG, "Backend: ${backend.name}")
+
+                protectFromLMKD()
+
+                val newEngine = Engine(
+                    EngineConfig(
+                        modelPath = modelFile.absolutePath,
+                        backend = backend,
+                        maxNumTokens = settings.maxKvTokens
+                    )
+                )
+                newEngine.initialize()
+                engine = newEngine
+                activeLoraFile = loraFile
+                currentModelName = modelFile.name
+                settings.lastLoadedModel = modelFile.name
+
+                LogBuffer.info(TAG, "Model loaded successfully: ${modelFile.name}")
+                true
+            } catch (e: Exception) {
+                Log.e(TAG, "Error loading LiteRT-LM model", e)
+                LogBuffer.error(TAG, "Failed to load model: ${e.message}")
+                false
             }
-            Log.i(TAG, "Selected backend: $backend")
-            LogBuffer.info(TAG, "Backend: $backend")
-
-            val settings = com.pixia.litertserver.SettingsManager(context)
-            val maxTokens = settings.maxKvTokens
-
-            val options = EngineConfig(
-                modelPath = modelFile.absolutePath,
-                backend = backend,
-                maxNumTokens = maxTokens
-            )
-            
-            activeLoraFile = loraFile
-                
-            protectFromLMKD()
-                
-            val newEngine = Engine(options)
-            newEngine.initialize()
-            engine = newEngine
-            
-            Log.i(TAG, "Model loaded successfully via LiteRT-LM.")
-            LogBuffer.info(TAG, "Model loaded successfully: ${modelFile.name}")
-            return@withContext true
-        } catch (e: Exception) {
-            Log.e(TAG, "Error loading LiteRT-LM model: ${e.message}")
-            LogBuffer.error(TAG, "Failed to load model: ${e.message}")
-            e.printStackTrace()
-            return@withContext false
         }
     }
 
     /**
-     * ASYNCHRONOUS Inference with Streaming (Flow)
-     * Protections: mutex timeout (30s anti-deadlock), inference timeout (5min), forced cancellation
+     * Streams the answer to the last message of [prompt]. Requests are served one at a time,
+     * each limited to 5 minutes.
      */
-    fun generateResponseStream(prompt: String): Flow<String> = callbackFlow {
-        val currentEngine = engine ?: throw IllegalStateException("Model not loaded")
-        Log.i(TAG, "Streaming generation requested (${prompt.length} characters)")
-        LogBuffer.info(TAG, "Inference requested: ${prompt.length} chars")
-
-        val job = launch {
-            // Anti-deadlock protection: timeout on mutex acquisition
-            val lockAcquired = withTimeoutOrNull(30_000L) {
-                inferenceMutex.lock()
-                true
-            }
-            if (lockAcquired == null) {
-                Log.e(TAG, "DEADLOCK DETECTED: 30s timeout waiting for inference mutex!")
-                LogBuffer.error(TAG, "DEADLOCK DETECTED: mutex timeout 30s")
-                close(IllegalStateException("Inference engine is stuck (mutex timeout). Restart the service."))
-                return@launch
-            }
-
+    fun generateResponseStream(prompt: ChatPrompt): Flow<String> = flow {
+        engineMutex.withLock {
+            val currentEngine = engine ?: throw IllegalStateException("Model not loaded")
+            LogBuffer.info(TAG, "Inference started")
             isBusy = true
+            var conversation: Conversation? = null
             try {
-                var conversation: Conversation? = null
-                try {
-                    val convConfig = if (activeLoraFile != null && activeLoraFile!!.exists()) {
-                        ConversationConfig(loraConfig = LoraConfig(loraPath = activeLoraFile!!.absolutePath))
-                    } else {
-                        ConversationConfig()
-                    }
-                    conversation = currentEngine.createConversation(convConfig)
-                    cancelActiveInference = {
-                        try { conversation.close() } catch (_: Exception) {}
-                    }
-
-                    // Timeout global de 5 minutes par inference
-                    val completion = kotlinx.coroutines.CompletableDeferred<Unit>()
-                    val callback = object : com.google.ai.edge.litertlm.MessageCallback {
-                        override fun onMessage(message: com.google.ai.edge.litertlm.Message) {
-                            val textChunk = message.toString()
-                            val unwrapped = if (textChunk.startsWith("Message(") && textChunk.endsWith(")")) {
-                                textChunk.removePrefix("Message(content=").removeSuffix(")")
-                            } else {
-                                textChunk.substringAfter("content=", textChunk)
-                            }
-                            val isEnd = unwrapped.contains("<end_of_turn>") || 
-                                        unwrapped.contains("<eos>") || 
-                                        unwrapped.contains("<|im_end|>") || 
-                                        unwrapped.contains("<|end|>") || 
-                                        unwrapped.contains("<|eot_id|>")
-
-                            val cleanedText = unwrapped
-                                .replace("<end_of_turn>", "")
-                                .replace("<eos>", "")
-                                .replace("<|im_end|>", "")
-                                .replace("<|end|>", "")
-                                .replace("<|eot_id|>", "")
-                                
-                            if (cleanedText.isNotEmpty()) {
-                                trySend(cleanedText)
-                            }
-
-                            if (isEnd) {
-                                cancelActiveInference?.invoke()
-                                completion.complete(Unit)
-                            }
-                        }
-
-                        override fun onDone() {
-                            completion.complete(Unit)
-                        }
-
-                        override fun onError(throwable: Throwable) {
-                            completion.completeExceptionally(throwable)
-                        }
-                    }
-
-                    withTimeout(300_000L) {
-                        conversation.sendMessageAsync(prompt, callback)
-                        completion.await() // Suspends safely until JNI callback finishes
-                    }
-                    close()
-                } catch (e: Exception) {
-                    if (e is kotlinx.coroutines.CancellationException || (e.cause is java.io.IOException && e.cause?.message?.contains("Broken pipe") == true)) {
-                        Log.i(TAG, "Inference cancelled by client (Broken pipe or Cancellation).")
-                    } else {
-                        Log.e(TAG, "Error during LiteRT-LM inference", e)
-                        LogBuffer.error(TAG, "Inference error: ${e.message}")
-                    }
-                    close(e)
-                } finally {
-                    cancelActiveInference = null
-                    try {
-                        conversation?.close()
-                    } catch (e: IllegalStateException) {
-                        // Ignore "Conversation is closed already."
-                    } catch (e: Exception) {
-                        Log.w(TAG, "Error closing conversation", e)
+                conversation = currentEngine.createConversation(
+                    ConversationConfig(
+                        systemInstruction = prompt.system?.let { Contents.of(it) },
+                        initialMessages = prompt.history,
+                        // The NPU backend does not support custom sampling.
+                        samplerConfig = prompt.sampler.takeUnless { settings.isNpuEnabled },
+                        loraConfig = activeLoraFile?.let { LoraConfig(loraPath = it.absolutePath) },
+                        maxOutputToken = prompt.maxTokens
+                    )
+                )
+                activeConversation = conversation
+                withTimeout(300_000L) {
+                    // Unlimited: the library silently drops chunks when its buffer is full.
+                    conversation.sendMessageStream(prompt.last).buffer(UNLIMITED).collect { message ->
+                        val text = message.toString()
+                        if (text.isNotEmpty()) emit(text)
                     }
                 }
+            } catch (e: TimeoutCancellationException) {
+                throw IllegalStateException("Inference timed out after 5 minutes", e)
+            } catch (e: CancellationException) {
+                // Client gone: rethrow. Otherwise unload() stopped the native inference: report it.
+                currentCoroutineContext().ensureActive()
+                throw IllegalStateException("Inference cancelled: model unloaded", e)
             } finally {
+                activeConversation = null
+                try {
+                    conversation?.cancelProcess()
+                    conversation?.close()
+                } catch (e: Exception) {
+                    Log.w(TAG, "Error closing conversation", e)
+                }
                 isBusy = false
-                inferenceMutex.unlock()
-                Log.i(TAG, "Inference mutex released.")
-                LogBuffer.info(TAG, "Inference finished, mutex released")
+                LogBuffer.info(TAG, "Inference finished")
             }
         }
+    }.flowOn(Dispatchers.IO)
 
-        awaitClose {
-            try {
-                cancelActiveInference?.invoke()
-            } catch (e: Exception) {
-                Log.w(TAG, "Error during forced inference cancellation", e)
-            }
-            job.cancel()
-            Log.i(TAG, "Generation flow closed (forced cancellation).")
-            LogBuffer.warn(TAG, "Inference cancelled (client disconnected)")
-        }
-    }
-
-    /**
-     * SYNCHRONOUS Inference (simulated by full flow collection)
-     */
-    suspend fun generateResponse(prompt: String): String {
+    suspend fun generateResponse(prompt: ChatPrompt): String {
         val stringBuilder = StringBuilder()
-        generateResponseStream(prompt).collect { chunk ->
-            stringBuilder.append(chunk)
-        }
+        generateResponseStream(prompt).collect { stringBuilder.append(it) }
         return stringBuilder.toString()
     }
 
-    fun unload() {
-        engine?.close()
+    /** Cancels the running inference, if any, then frees the model. */
+    suspend fun unload() = withContext(Dispatchers.IO) {
+        try {
+            activeConversation?.cancelProcess()
+        } catch (e: IllegalStateException) {
+            // The conversation finished in the meantime.
+        }
+        engineMutex.withLock { closeEngine() }
+    }
+
+    private fun closeEngine() {
+        val oldEngine = engine ?: return
         engine = null
+        activeLoraFile = null
         currentModelName = ""
-        Log.i(TAG, "Model unloaded from memory (LiteRT-LM).")
+        oldEngine.close()
         LogBuffer.info(TAG, "Model unloaded from memory")
     }
 

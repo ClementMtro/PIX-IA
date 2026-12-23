@@ -5,6 +5,8 @@ import android.util.Log
 import com.pixia.litertserver.LogBuffer
 import com.pixia.litertserver.LiteRTService
 import com.pixia.litertserver.SettingsManager
+import com.pixia.litertserver.isModelFileName
+import com.pixia.litertserver.modelFile
 import com.pixia.litertserver.SystemMetricsHelper
 import com.pixia.litertserver.litert.LiteRTEngine
 import io.ktor.server.application.*
@@ -14,25 +16,16 @@ import io.ktor.server.response.*
 import io.ktor.server.routing.*
 import io.ktor.server.request.*
 import io.ktor.http.HttpStatusCode
+import io.ktor.server.plugins.BadRequestException
 import io.ktor.server.plugins.contentnegotiation.*
 import io.ktor.serialization.kotlinx.json.*
 import io.ktor.server.plugins.cors.routing.*
 import io.ktor.http.HttpMethod
 import io.ktor.http.HttpHeaders
-import io.ktor.client.HttpClient
-import io.ktor.client.engine.cio.CIO as ClientCIO
-import io.ktor.client.plugins.contentnegotiation.ContentNegotiation as ClientContentNegotiation
-import io.ktor.client.request.get as clientGet
-import io.ktor.client.request.prepareGet
-import io.ktor.client.statement.HttpResponse
-import io.ktor.client.statement.bodyAsChannel
 import io.ktor.http.ContentType
-import io.ktor.http.content.PartData
-import io.ktor.http.content.forEachPart
-import io.ktor.http.content.streamProvider
+import io.ktor.utils.io.jvm.javaio.copyTo
+import com.pixia.litertserver.litert.toChatPrompt
 import kotlinx.serialization.json.Json
-import kotlinx.serialization.json.jsonObject
-import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.encodeToString
 import java.io.File
 import java.util.UUID
@@ -44,28 +37,9 @@ class KtorServer(
     private val settings: SettingsManager
 ) {
 
-    private var server: ApplicationEngine? = null
+    private var server: EmbeddedServer<*, *>? = null
     private val TAG = "KtorServer"
     private val metricsHelper = SystemMetricsHelper(context)
-
-    private val httpClient = HttpClient(ClientCIO) {
-        install(ClientContentNegotiation) {
-            json(Json {
-                ignoreUnknownKeys = true
-                isLenient = true
-            })
-        }
-        install(io.ktor.client.plugins.HttpRedirect) {
-            checkHttpMethod = false
-            allowHttpsDowngrade = false
-        }
-        install(io.ktor.client.plugins.UserAgent) {
-            agent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"
-        }
-        engine {
-            requestTimeout = 600_000 // 10 minutes for large downloads
-        }
-    }
 
     private fun checkApiKey(call: ApplicationCall): Boolean {
         val configuredKey = settings.serverApiKey
@@ -79,7 +53,7 @@ class KtorServer(
 
     fun start() {
         if (server != null) {
-            Log.i(TAG, "Le serveur Ktor est deja in progress d'execution.")
+            Log.i(TAG, "Ktor server is already running.")
             return
         }
         Log.i(TAG, "Starting Ktor server on port 3000...")
@@ -138,18 +112,25 @@ class KtorServer(
                 }
 
                 post("/admin/upload_raw") {
-                    val fileName = call.request.queryParameters["filename"] ?: "model.litertlm"
-                    val file = File(modelsDir, fileName)
-                    withContext(Dispatchers.IO) {
-                        val channel = call.receiveChannel()
-                        file.outputStream().buffered().use { output ->
-                            val buffer = ByteArray(8192)
-                            while (!channel.isClosedForRead) {
-                                val read = channel.readAvailable(buffer, 0, buffer.size)
-                                if (read <= 0) break
-                                output.write(buffer, 0, read)
-                            }
+                    val fileName = call.request.queryParameters["filename"]
+                    val file = modelFile(modelsDir, fileName)
+                    if (file == null) {
+                        call.respondError(HttpStatusCode.BadRequest, "Invalid model file name")
+                        return@post
+                    }
+                    // Written aside first, so an interrupted upload never passes for a valid model.
+                    val partFile = File(modelsDir, "$fileName.part")
+                    try {
+                        val received = withContext(Dispatchers.IO) {
+                            partFile.outputStream().use { call.receiveChannel().copyTo(it) }
                         }
+                        val expected = call.request.contentLength()
+                        if ((expected != null && received != expected) || !partFile.renameTo(file)) {
+                            call.respondError(HttpStatusCode.InternalServerError, "Upload incomplete")
+                            return@post
+                        }
+                    } finally {
+                        partFile.delete()
                     }
                     LogBuffer.info(TAG, "Model uploaded: $fileName (${file.length() / (1024*1024)} MB)")
                     call.respondText("Upload OK", ContentType.Text.Plain)
@@ -159,13 +140,10 @@ class KtorServer(
                     val params = call.receiveParameters()
                     val modelName = params["model_name"]
                     if (modelName != null) {
-                        val file = File(modelsDir, modelName)
-                        if (file.exists()) {
+                        val file = modelFile(modelsDir, modelName)
+                        if (file?.exists() == true) {
                             LogBuffer.info(TAG, "Loading model: $modelName")
-                            liteRTEngine.unload()
-                            liteRTEngine.loadModel(file, null, settings.isGpuEnabled, settings.isNpuEnabled)
-                            liteRTEngine.currentModelName = modelName
-                            settings.lastLoadedModel = modelName
+                            liteRTEngine.loadModel(file)
                         }
                     }
                     call.respondText("<script>window.location.href='/admin';</script>", ContentType.Text.Html)
@@ -174,7 +152,6 @@ class KtorServer(
                 post("/admin/unload_model") {
                     LogBuffer.info(TAG, "Manual model unloading")
                     liteRTEngine.unload()
-                    liteRTEngine.currentModelName = ""
                     call.respondText("<script>window.location.href='/admin';</script>", ContentType.Text.Html)
                 }
 
@@ -182,8 +159,8 @@ class KtorServer(
                     val params = call.receiveParameters()
                     val modelName = params["model_name"]
                     if (modelName != null) {
-                        val file = File(modelsDir, modelName)
-                        if (file.exists()) {
+                        val file = modelFile(modelsDir, modelName)
+                        if (file?.exists() == true) {
                             file.delete()
                             LogBuffer.info(TAG, "Model deleted: $modelName")
                             if (liteRTEngine.currentModelName == modelName) {
@@ -200,7 +177,7 @@ class KtorServer(
                         action = LiteRTService.ACTION_RESTART
                     }
                     this@KtorServer.context.startService(intent)
-                    call.respondText("<html><body style='background:#1a1a2e;color:#e0e0e0;font-family:sans-serif;text-align:center;padding:50px'><h2>Redemarrage in progress...</h2><p>Rechargement dans 5 secondes</p><script>setTimeout(function(){window.location.href='/admin';},5000);</script></body></html>", ContentType.Text.Html)
+                    call.respondText("<html><body style='background:#1a1a2e;color:#e0e0e0;font-family:sans-serif;text-align:center;padding:50px'><h2>Restarting...</h2><p>Reloading in 5 seconds</p><script>setTimeout(function(){window.location.href='/admin';},5000);</script></body></html>", ContentType.Text.Html)
                 }
                 get("/admin/metrics") {
                     val metrics = metricsHelper.getMetrics()
@@ -209,15 +186,15 @@ class KtorServer(
                 }
 
                 // ============================================================
-                // API ENDPOINTS (protegees par API Key)
+                // API ENDPOINTS (protected by the API key)
                 // ============================================================
 
                 get("/v1/models") {
                     if (!checkApiKey(call)) {
-                        call.respond(HttpStatusCode.Unauthorized, """{"error":"Invalid API key"}""")
+                        call.respondError(HttpStatusCode.Unauthorized, "Invalid API key")
                         return@get
                     }
-                    val files = modelsDir.listFiles { _, name -> name.endsWith(".tflite") || name.endsWith(".litertlm") }
+                    val files = modelsDir.listFiles { _, name -> isModelFileName(name) }
                     val modelsList = files?.map {
                         ModelData(id = it.name, created = it.lastModified() / 1000)
                     } ?: emptyList()
@@ -227,7 +204,7 @@ class KtorServer(
 
                 get("/slots") {
                     if (!checkApiKey(call)) {
-                        call.respond(HttpStatusCode.Unauthorized, """{"error":"Invalid API key"}""")
+                        call.respondError(HttpStatusCode.Unauthorized, "Invalid API key")
                         return@get
                     }
                     val isProcessing = liteRTEngine.isBusy
@@ -238,7 +215,7 @@ class KtorServer(
 
                 post("/v1/chat/completions") {
                     if (!checkApiKey(call)) {
-                        call.respond(HttpStatusCode.Unauthorized, """{"error":"Invalid API key"}""")
+                        call.respondError(HttpStatusCode.Unauthorized, "Invalid API key")
                         return@post
                     }
                     try {
@@ -249,14 +226,10 @@ class KtorServer(
                         val loadRequestedModel = suspend {
                             val requestedModel = request.model
                             if (requestedModel != liteRTEngine.currentModelName && requestedModel.isNotEmpty()) {
-                                val modelFile = File(modelsDir, requestedModel)
-                                if (modelFile.exists()) {
+                                val file = modelFile(modelsDir, requestedModel)
+                                if (file?.exists() == true) {
                                     LogBuffer.info(TAG, "API auto-loading model: $requestedModel")
-                                    liteRTEngine.unload()
-                                    val loaded = liteRTEngine.loadModel(modelFile, null, settings.isGpuEnabled, settings.isNpuEnabled)
-                                    if (loaded) {
-                                        liteRTEngine.currentModelName = requestedModel
-                                        settings.lastLoadedModel = requestedModel
+                                    if (liteRTEngine.loadModel(file)) {
                                         null // Success
                                     } else {
                                         LogBuffer.error(TAG, "API failed to load model: $requestedModel")
@@ -266,35 +239,40 @@ class KtorServer(
                                     LogBuffer.error(TAG, "API requested unknown model: $requestedModel")
                                     "Model '$requestedModel' not found on server"
                                 }
+                            } else if (liteRTEngine.currentModelName.isEmpty()) {
+                                "No model loaded"
                             } else null
                         }
 
                         // NORMAL INFERENCE (Local)
-                        val finalMessages = request.messages
-                        val prompt = buildPrompt(request.model, finalMessages)
-                        LogBuffer.info(TAG, "Prompt built: ${prompt.length} chars, ${finalMessages.size} messages")
+                        val prompt = request.toChatPrompt()
 
                         if (request.stream == true) {
                             val responseId = "chatcmpl-" + UUID.randomUUID().toString()
                             val createdTime = System.currentTimeMillis() / 1000
 
                             call.respondTextWriter(contentType = ContentType.Text.EventStream) {
+                                // The keep-alive ping writes from another thread: keep events whole.
+                                val lock = Any()
+                                fun send(event: String) = synchronized(lock) {
+                                    write(event)
+                                    flush()
+                                }
+
                                 val initialChunk = ChatCompletionChunk(
                                     id = responseId,
                                     created = createdTime,
                                     model = request.model,
                                     choices = listOf(ChunkChoice(index = 0, delta = Delta(role = "assistant", content = "")))
                                 )
-                                write("data: ${Json.encodeToString(initialChunk)}\n\n")
-                                flush()
+                                send("data: ${Json.encodeToString(initialChunk)}\n\n")
 
                                 // KEEP-ALIVE PING (Prevent client timeout during long prefill or load)
                                 val pingJob = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.IO).launch {
                                     while (isActive) {
                                         kotlinx.coroutines.delay(5000)
                                         try {
-                                            write(":\n\n") // SSE comment
-                                            flush()
+                                            send(":\n\n") // SSE comment
                                         } catch (e: Exception) {
                                             break
                                         }
@@ -306,9 +284,7 @@ class KtorServer(
                                 val error = loadRequestedModel()
                                 if (error != null) {
                                     val errChunk = ChatCompletionChunk(id = responseId, created = createdTime, model = request.model, choices = listOf(ChunkChoice(index = 0, delta = Delta(content = "\n[Error: $error]"))))
-                                    write("data: ${Json.encodeToString(errChunk)}\n\n")
-                                    write("data: [DONE]\n\n")
-                                    flush()
+                                    send("data: ${Json.encodeToString(errChunk)}\n\ndata: [DONE]\n\n")
                                     return@respondTextWriter
                                 }
 
@@ -319,8 +295,7 @@ class KtorServer(
                                 flow.collect { token ->
                                     tokenCount++
                                     val chunk = ChatCompletionChunk(id = responseId, created = createdTime, model = request.model, choices = listOf(ChunkChoice(index = 0, delta = Delta(content = token))))
-                                    write("data: ${Json.encodeToString(chunk)}\n\n")
-                                    flush()
+                                    send("data: ${Json.encodeToString(chunk)}\n\n")
                                 }
 
                                 val durationMs = System.currentTimeMillis() - startTime
@@ -333,9 +308,7 @@ class KtorServer(
                                         model = request.model,
                                         choices = listOf(ChunkChoice(index = 0, delta = Delta(), finish_reason = "stop"))
                                     )
-                                    write("data: ${Json.encodeToString(finalChunk)}\n\n")
-                                    write("data: [DONE]\n\n")
-                                    flush()
+                                    send("data: ${Json.encodeToString(finalChunk)}\n\ndata: [DONE]\n\n")
                                 } finally {
                                     pingJob.cancel()
                                 }
@@ -343,7 +316,7 @@ class KtorServer(
                         } else {
                             val error = loadRequestedModel()
                             if (error != null) {
-                                call.respond(HttpStatusCode.BadRequest, """{"error":"$error"}""")
+                                call.respondError(HttpStatusCode.BadRequest, error)
                                 return@post
                             }
                             
@@ -358,13 +331,17 @@ class KtorServer(
                         }
 
                     } catch (e: Exception) {
-                        if (e is kotlinx.coroutines.CancellationException || (e is java.io.IOException && e.message?.contains("Broken pipe") == true)) {
+                        // IllegalArgumentException: invalid messages or sampling parameters.
+                        if (e is BadRequestException || e is IllegalArgumentException) {
+                            LogBuffer.warn(TAG, "Bad request: ${e.message}")
+                            call.respondError(HttpStatusCode.BadRequest, e.message ?: "Bad request")
+                        } else if (e is kotlinx.coroutines.CancellationException || (e is java.io.IOException && e.message?.contains("Broken pipe") == true)) {
                             Log.i(TAG, "Inference cancelled by client (Broken pipe or Cancellation).")
                         } else {
                             Log.e(TAG, "Error /v1/chat/completions", e)
                             LogBuffer.error(TAG, "Inference error: ${e.message}")
                             try {
-                                call.respond(HttpStatusCode.InternalServerError, e.localizedMessage ?: "Unknown error")
+                                call.respondError(HttpStatusCode.InternalServerError, e.localizedMessage ?: "Unknown error")
                             } catch (ignore: Exception) {}
                         }
                     }
@@ -378,7 +355,6 @@ class KtorServer(
     fun stop() {
         server?.stop(1000, 2000)
         server = null
-        httpClient.close()
         Log.i(TAG, "Ktor server stopped.")
         LogBuffer.info(TAG, "Server stopped")
     }
@@ -395,21 +371,8 @@ class KtorServer(
         )
     }
 
-    private fun buildPrompt(modelName: String, messages: List<Message>): String {
-        val builder = StringBuilder()
-        // Format standard (Gemma)
-        for (msg in messages) {
-            val content = msg.content ?: continue
-            when (msg.role) {
-                "system" -> builder.append("<start_of_turn>user\n[System Instructions] $content<end_of_turn>\n")
-                "user" -> builder.append("<start_of_turn>user\n$content<end_of_turn>\n")
-                "tool" -> builder.append("<start_of_turn>user\n[Tool Result] $content<end_of_turn>\n")
-                else -> builder.append("<start_of_turn>model\n$content<end_of_turn>\n")
-            }
-        }
-        builder.append("<start_of_turn>model\n")
-        return builder.toString()
-    }
+    private suspend fun ApplicationCall.respondError(status: HttpStatusCode, message: String) =
+        respondText(Json.encodeToString(mapOf("error" to message)), ContentType.Application.Json, status)
 
     // ============================================================
     // HTML Builders
@@ -419,7 +382,7 @@ class KtorServer(
         val currentModel = liteRTEngine.currentModelName
         val isBusy = liteRTEngine.isBusy
 
-        val localModels = modelsDir.listFiles { _, name -> name.endsWith(".tflite") || name.endsWith(".litertlm") }
+        val localModels = modelsDir.listFiles { _, name -> isModelFileName(name) }
             ?.sortedBy { it.name }
             ?.joinToString("") { file ->
                 val sizeMb = file.length() / (1024 * 1024)

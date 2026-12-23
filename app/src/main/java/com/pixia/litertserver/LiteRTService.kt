@@ -57,12 +57,12 @@ class LiteRTService : Service() {
             }
             ACTION_RESTART -> {
                 LogBuffer.info(TAG, "Restarting service...")
-                stopServer()
-                // Recreate the engine and server
-                liteRTEngine = LiteRTEngine(applicationContext)
-                ktorServer = KtorServer(this, liteRTEngine, settingsManager)
-                startServer()
-                LogBuffer.info(TAG, "Service restarted successfully")
+                serviceScope.launch {
+                    ktorServer.stop()
+                    liteRTEngine.unload()
+                    startServer()
+                    LogBuffer.info(TAG, "Service restarted successfully")
+                }
             }
             ACTION_CHANGE_MODEL -> {
                 val modelName = intent?.getStringExtra(EXTRA_MODEL_NAME)
@@ -74,7 +74,6 @@ class LiteRTService : Service() {
                 }
             }
             ACTION_STOP -> {
-                stopServer()
                 stopSelf()
             }
         }
@@ -101,19 +100,12 @@ class LiteRTService : Service() {
         ktorServer.start()
         // Auto-load the last used model
         val lastModel = settingsManager.lastLoadedModel
-        if (lastModel.isNotEmpty()) {
+        if (lastModel.isNotEmpty() && liteRTEngine.currentModelName.isEmpty()) {
             serviceScope.launch {
                 val modelsDir = File(applicationContext.filesDir, "models")
                 val modelFile = File(modelsDir, lastModel)
                 if (modelFile.exists()) {
-                    LogBuffer.info(TAG, "Auto-loading last model: $lastModel")
-                    val success = liteRTEngine.loadModel(modelFile, null, settingsManager.isGpuEnabled, settingsManager.isNpuEnabled)
-                    if (success) {
-                        liteRTEngine.currentModelName = lastModel
-                        LogBuffer.info(TAG, "Model $lastModel loaded successfully")
-                    } else {
-                        LogBuffer.error(TAG, "Failed to load $lastModel")
-                    }
+                    liteRTEngine.loadModel(modelFile)
                 } else {
                     LogBuffer.warn(TAG, "Last model not found: ${modelFile.absolutePath}")
                 }
@@ -125,18 +117,12 @@ class LiteRTService : Service() {
         serviceScope.launch {
             Log.i(TAG, "Model change requested: $modelName (LoRA: $loraName)")
             LogBuffer.info(TAG, "Changing model: $modelName" + if (!loraName.isNullOrEmpty()) " with LoRA $loraName" else "")
-            liteRTEngine.unload()
-
             val internalDir = applicationContext.filesDir
             val modelFile = File(internalDir, "models/$modelName")
             val loraFile = if (!loraName.isNullOrEmpty() && loraName != "none") File(internalDir, "loras/$loraName") else null
 
             if (modelFile.exists()) {
-                liteRTEngine.loadModel(modelFile, if (loraFile?.exists() == true) loraFile else null, settingsManager.isGpuEnabled, settingsManager.isNpuEnabled)
-                liteRTEngine.currentModelName = modelName
-                settingsManager.lastLoadedModel = modelName
-                Log.i(TAG, "New model loaded successfully.")
-                LogBuffer.info(TAG, "Model $modelName loaded")
+                liteRTEngine.loadModel(modelFile, loraFile?.takeIf { it.exists() })
             } else {
                 Log.e(TAG, "Model file does not exist: ${modelFile.absolutePath}")
                 LogBuffer.error(TAG, "Model not found: ${modelFile.absolutePath}")
@@ -144,19 +130,17 @@ class LiteRTService : Service() {
         }
     }
 
-    private fun stopServer() {
-        ktorServer.stop()
-        liteRTEngine.unload()
-        serviceScope.cancel()
-        LogBuffer.info(TAG, "Service stopped")
-    }
-
     override fun onBind(intent: Intent?): IBinder? {
         return null
     }
 
     override fun onDestroy() {
-        stopServer()
+        // Off the main thread: unloading waits for a running inference or model load.
+        serviceScope.launch {
+            ktorServer.stop()
+            liteRTEngine.unload()
+            LogBuffer.info(TAG, "Service stopped")
+        }.invokeOnCompletion { serviceScope.cancel() }
         super.onDestroy()
         Log.i(TAG, "Service destroyed.")
     }
@@ -164,7 +148,7 @@ class LiteRTService : Service() {
     private fun createNotificationChannel() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             val serviceChannel = NotificationChannel(
-                "litert_channel",
+                CHANNEL_ID,
                 "Pix-IA Channel",
                 NotificationManager.IMPORTANCE_LOW
             )
