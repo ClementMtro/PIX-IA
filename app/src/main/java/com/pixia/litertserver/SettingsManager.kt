@@ -14,6 +14,10 @@ class SettingsManager(context: Context) {
         get() = prefs.getBoolean("is_npu_enabled", false)
         set(value) = prefs.edit().putBoolean("is_npu_enabled", value).apply()
 
+    var isVisionEnabled: Boolean
+        get() = prefs.getBoolean("is_vision_enabled", false)
+        set(value) = prefs.edit().putBoolean("is_vision_enabled", value).apply()
+
     var maxKvTokens: Int
         get() = prefs.getInt("max_kv_tokens", 4096)
         set(value) = prefs.edit().putInt("max_kv_tokens", value).apply()
@@ -28,6 +32,11 @@ class SettingsManager(context: Context) {
         set(value) = prefs.edit().putString("last_loaded_model", value).apply()
 
     // --- Securite ---
+    /** Empty: the admin panel only opens from the app itself. */
+    var adminPassword: String
+        get() = prefs.getString("admin_password", "") ?: ""
+        set(value) = prefs.edit().putString("admin_password", value).apply()
+
     var serverApiKey: String
         get() = prefs.getString("server_api_key", "") ?: ""
         set(value) = prefs.edit().putString("server_api_key", value).apply()

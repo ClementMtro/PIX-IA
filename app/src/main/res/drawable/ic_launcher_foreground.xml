@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Speech bubble with a four-pointed spark cut out -->
+    <path
+        android:fillColor="#60A5FA"
+        android:fillType="evenOdd"
+        android:pathData="M36,32H72A8,8 0 0 1 80,40V62A8,8 0 0 1 72,70H54L42,80V70H36A8,8 0 0 1 28,62V40A8,8 0 0 1 36,32ZM54,38Q56,49 67,51Q56,53 54,64Q52,53 41,51Q52,49 54,38Z" />
+</vector>

@@ -63,5 +63,6 @@ dependencies {
     implementation("org.jetbrains.kotlinx:kotlinx-serialization-json:1.13.0")
     implementation("com.google.ai.edge.litertlm:litertlm-android:0.21.0")
 
+    testImplementation("io.ktor:ktor-server-test-host:$ktorVersion")
     testImplementation("junit:junit:4.13.2")
 }
