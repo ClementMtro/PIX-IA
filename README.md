@@ -54,7 +54,7 @@ From the dashboard, you can:
 4. The server will start automatically on port `3000`.
 
 ### Building
-APKs are built by GitHub Actions on every pull request and push to `main`. Pushing a `v*` tag also publishes a release with the APK attached. To build locally instead, run `./gradlew assembleDebug` (JDK 17+).
+APKs are built by GitHub Actions on every pull request and push to `main`. Pushing a `v*` tag also publishes a release with the APK attached. To build locally instead, run `./gradlew assembleDebug` (JDK 25).
 
 ---
 
