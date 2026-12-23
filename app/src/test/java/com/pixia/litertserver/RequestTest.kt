@@ -4,8 +4,10 @@ import com.pixia.litertserver.ktor.ChatCompletionRequest
 import com.pixia.litertserver.ktor.Message
 import com.pixia.litertserver.litert.toChatPrompt
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertThrows
+import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.File
 
@@ -29,6 +31,16 @@ class RequestTest {
         val sampler = request("user" to "Hi").copy(temperature = 0.5f).toChatPrompt().sampler!!
         assertEquals(0.5, sampler.temperature, 0.0)
         assertEquals(64, sampler.topK)
+    }
+
+    @Test
+    fun recognizesNextTurn() {
+        val first = request("user" to "Hi").toChatPrompt()
+        val next = request("user" to "Hi", "assistant" to "Hello", "user" to "So?")
+        assertTrue(next.toChatPrompt().continues(first, "Hello\n"))
+        assertFalse(next.toChatPrompt().continues(first, "Bye"))
+        assertFalse(next.copy(top_k = 1).toChatPrompt().continues(first, "Hello"))
+        assertFalse(first.continues(first, "Hello"))
     }
 
     @Test

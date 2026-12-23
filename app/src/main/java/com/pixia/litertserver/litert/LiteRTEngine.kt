@@ -39,6 +39,10 @@ class LiteRTEngine(private val context: Context) {
     var isBusy: Boolean = false
         private set
 
+    // Last finished conversation, kept open so its next turn does not re-read the whole history.
+    private class Session(val conversation: Conversation, val prompt: ChatPrompt, val answer: String)
+    private var session: Session? = null
+
     @Volatile
     private var activeConversation: Conversation? = null
 
@@ -77,7 +81,8 @@ class LiteRTEngine(private val context: Context) {
                     EngineConfig(
                         modelPath = modelFile.absolutePath,
                         backend = backend,
-                        maxNumTokens = settings.maxKvTokens
+                        maxNumTokens = settings.maxKvTokens,
+                        speculativeDecodingConfig = speculativeDecoding(modelFile)
                     )
                 )
                 newEngine.initialize()
@@ -107,7 +112,11 @@ class LiteRTEngine(private val context: Context) {
             isBusy = true
             var conversation: Conversation? = null
             try {
-                conversation = currentEngine.createConversation(
+                val previous = session
+                session = null
+                val reused = previous?.conversation?.takeIf { prompt.continues(previous.prompt, previous.answer) }
+                if (reused == null) previous?.conversation?.close() else LogBuffer.info(TAG, "Continuing the conversation")
+                conversation = reused ?: currentEngine.createConversation(
                     ConversationConfig(
                         systemInstruction = prompt.system?.let { Contents.of(it) },
                         initialMessages = prompt.history,
@@ -118,13 +127,21 @@ class LiteRTEngine(private val context: Context) {
                     )
                 )
                 activeConversation = conversation
+                val answer = StringBuilder()
+                var finishReason: String? = null
                 withTimeout(300_000L) {
                     // Unlimited: the library silently drops chunks when its buffer is full.
                     conversation.sendMessageStream(prompt.last).buffer(UNLIMITED).collect { message ->
+                        finishReason = message.finishReason
                         val text = message.toString()
-                        if (text.isNotEmpty()) emit(text)
+                        if (text.isNotEmpty()) {
+                            answer.append(text)
+                            emit(text)
+                        }
                     }
                 }
+                // Any other reason means it was cut short, e.g. by a full context window.
+                if (finishReason == "stop") session = Session(conversation, prompt, answer.toString())
             } catch (e: TimeoutCancellationException) {
                 throw IllegalStateException("Inference timed out after 5 minutes", e)
             } catch (e: CancellationException) {
@@ -134,8 +151,10 @@ class LiteRTEngine(private val context: Context) {
             } finally {
                 activeConversation = null
                 try {
-                    conversation?.cancelProcess()
-                    conversation?.close()
+                    if (session == null) {
+                        conversation?.cancelProcess()
+                        conversation?.close()
+                    }
                 } catch (e: Exception) {
                     Log.w(TAG, "Error closing conversation", e)
                 }
@@ -161,8 +180,22 @@ class LiteRTEngine(private val context: Context) {
         engineMutex.withLock { closeEngine() }
     }
 
+    /** Faster generation with identical output, for models that ship a drafter. */
+    private fun speculativeDecoding(modelFile: File): SpeculativeDecodingConfig? = try {
+        val supported = ModelInfo.from(modelFile.absolutePath).use {
+            it is ModelInfo.Llm && it.hasSpeculativeDecodingSupport()
+        }
+        LogBuffer.info(TAG, "Speculative decoding supported: $supported")
+        if (supported) SpeculativeDecodingConfig(SpeculativeDecodingMode.ADAPTIVE) else null
+    } catch (e: Exception) {
+        Log.w(TAG, "Unable to read the model info", e)
+        null
+    }
+
     private fun closeEngine() {
         val oldEngine = engine ?: return
+        session?.conversation?.close()
+        session = null
         engine = null
         activeLoraFile = null
         currentModelName = ""

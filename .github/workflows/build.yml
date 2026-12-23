@@ -3,15 +3,13 @@ name: Build
 on:
   push:
     branches: [main]
-    tags: ["v*"]
   pull_request:
-  workflow_dispatch:
 
 permissions:
   contents: read
 
 jobs:
-  build:
+  test:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -20,16 +18,38 @@ jobs:
           distribution: temurin
           java-version: 25 # LiteRT-LM ships Java 25 bytecode, which the unit tests load
           cache: gradle
-      - run: ./gradlew testDebugUnitTest assembleDebug
+      - run: ./gradlew testDebugUnitTest
+
+  apk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: 25
+          cache: gradle
+      - name: Build the APK
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+        run: |
+          if [ -n "$KEYSTORE_BASE64" ]; then
+            export KEYSTORE_FILE="$RUNNER_TEMP/release.p12"
+            echo "$KEYSTORE_BASE64" | base64 -d > "$KEYSTORE_FILE"
+          else
+            echo "::warning::No signing key in the secrets: this APK cannot update a previous install."
+          fi
+          ./gradlew assembleRelease
+          mv app/build/outputs/apk/release/app-release.apk pix-ia.apk
       - uses: actions/upload-artifact@v7
         with:
           name: pix-ia-apk
-          path: app/build/outputs/apk/debug/app-debug.apk
-          if-no-files-found: error
+          path: pix-ia.apk
 
   release:
-    if: startsWith(github.ref, 'refs/tags/v')
-    needs: build
+    if: github.event_name == 'push'
+    needs: [test, apk]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -37,7 +57,7 @@ jobs:
       - uses: actions/download-artifact@v8
         with:
           name: pix-ia-apk
-      - run: gh release create "$GITHUB_REF_NAME" app-debug.apk --generate-notes
+      - run: gh release create "v1.1.$GITHUB_RUN_NUMBER" pix-ia.apk --target "$GITHUB_SHA" --generate-notes
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}

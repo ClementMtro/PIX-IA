@@ -12,13 +12,29 @@ android {
         minSdk = 26
         // Kept at 34: 35+ forces edge-to-edge on the WebView and 37 restricts local network access.
         targetSdk = 34
-        versionCode = 2
-        versionName = "1.1"
+        // Each CI build must be installable over the previous one.
+        val build = System.getenv("GITHUB_RUN_NUMBER")?.toInt() ?: 0
+        versionCode = 100 + build
+        versionName = "1.1.$build"
         ndk {
             abiFilters.add("arm64-v8a")
         }
     }
 
+    signingConfigs {
+        create("release") {
+            storeFile = System.getenv("KEYSTORE_FILE")?.let { file(it) }
+            storePassword = System.getenv("KEYSTORE_PASSWORD")
+            keyAlias = "pixia"
+            keyPassword = System.getenv("KEYSTORE_PASSWORD")
+        }
+    }
+    buildTypes {
+        release {
+            // Without the keystore (forks, local builds), fall back to the machine's debug key.
+            signingConfig = signingConfigs.getByName(if (System.getenv("KEYSTORE_FILE") != null) "release" else "debug")
+        }
+    }
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17

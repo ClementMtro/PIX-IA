@@ -48,13 +48,13 @@ From the dashboard, you can:
 - Pre-converted `.tflite` or `.litertlm` models (e.g., Gemma 2B converted for LiteRT).
 
 ### Installation
-1. Download the APK from the [Releases](https://github.com/ClementMtro/PIX-IA/releases) page, or from the artifacts of the latest [Build](https://github.com/ClementMtro/PIX-IA/actions/workflows/build.yml) run.
-2. Install it on your device.
+1. On your phone, download [pix-ia.apk](https://github.com/ClementMtro/PIX-IA/releases/latest/download/pix-ia.apk) (latest release).
+2. Open it and allow your browser to install apps.
 3. Launch the app and allow notifications.
 4. The server will start automatically on port `3000`.
 
 ### Building
-APKs are built by GitHub Actions on every pull request and push to `main`. Pushing a `v*` tag also publishes a release with the APK attached. To build locally instead, run `./gradlew assembleDebug` (JDK 25).
+APKs are built by GitHub Actions on every pull request. Each push to `main` also publishes a release with the APK attached. They are signed with the key in the `KEYSTORE_BASE64` and `KEYSTORE_PASSWORD` repository secrets; without them each build gets a throwaway key and cannot update a previous install. To build locally instead, run `./gradlew assembleRelease` (JDK 25).
 
 ---
 

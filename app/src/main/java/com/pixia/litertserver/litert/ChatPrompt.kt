@@ -11,7 +11,14 @@ class ChatPrompt(
     val last: Message,
     val sampler: SamplerConfig?,
     val maxTokens: Int?
-)
+) {
+    /** True if this is the next turn of the conversation where [previous] got [answer]. */
+    fun continues(previous: ChatPrompt, answer: String): Boolean =
+        system == previous.system && sampler == previous.sampler && maxTokens == previous.maxTokens &&
+            // Trimmed: clients often strip the answer before sending it back.
+            history.map { it.toString().trim() } ==
+            (previous.history + previous.last).map { it.toString().trim() } + answer.trim()
+}
 
 /** @throws IllegalArgumentException if the messages or the sampling parameters are invalid. */
 fun ChatCompletionRequest.toChatPrompt(): ChatPrompt {
