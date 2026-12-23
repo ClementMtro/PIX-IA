@@ -487,7 +487,7 @@ input[type="checkbox"]{margin-right:6px}
                 <label>Server API Key (Bearer token)</label>
                 <input type="password" name="server_api_key" value="${settings.serverApiKey}" placeholder="Leave empty = no auth">
                 <label>Max KV Cache Tokens (Reduce if OOM/Crashes)</label>
-                <input type="number" name="max_kv_tokens" value="${settings.maxKvTokens}" placeholder="8192" style="width:100%;padding:7px;background:#374151;border:1px solid #4b5563;border-radius:4px;color:#f3f4f6;font-size:13px">
+                <input type="number" name="max_kv_tokens" value="${settings.maxKvTokens}" placeholder="4096" style="width:100%;padding:7px;background:#374151;border:1px solid #4b5563;border-radius:4px;color:#f3f4f6;font-size:13px">
             </div>
         </div>
         <br>
