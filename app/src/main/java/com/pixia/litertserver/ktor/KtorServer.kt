@@ -24,6 +24,9 @@ import io.ktor.http.HttpMethod
 import io.ktor.http.HttpHeaders
 import io.ktor.http.ContentType
 import io.ktor.utils.io.jvm.javaio.copyTo
+import io.ktor.http.withCharset
+import com.pixia.litertserver.litert.ChatPrompt
+import com.pixia.litertserver.litert.jsonArguments
 import com.pixia.litertserver.litert.toChatPrompt
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.encodeToString
@@ -36,6 +39,14 @@ class KtorServer(
     private val liteRTEngine: LiteRTEngine,
     private val settings: SettingsManager
 ) {
+
+    // Defaults included: OpenAI clients rely on constant fields such as "object" and "type".
+    private val json = Json {
+        encodeDefaults = true
+        explicitNulls = false
+        isLenient = true
+        ignoreUnknownKeys = true
+    }
 
     private var server: EmbeddedServer<*, *>? = null
     private val TAG = "KtorServer"
@@ -60,11 +71,7 @@ class KtorServer(
         LogBuffer.info(TAG, "Starting server on port 3000")
         server = embeddedServer(CIO, port = 3000, host = "0.0.0.0") {
             install(ContentNegotiation) {
-                json(Json {
-                    prettyPrint = true
-                    isLenient = true
-                    ignoreUnknownKeys = true
-                })
+                json(json)
             }
             install(CORS) {
                 anyHost()
@@ -81,108 +88,130 @@ class KtorServer(
                 // ============================================================
                 // ADMIN WEB UI
                 // ============================================================
-                get("/admin") {
-                    call.respondText(buildAdminHtml(modelsDir), ContentType.Text.Html)
-                }
+                val adminAuth = adminAuth { settings.adminPassword }
+                route("/admin") {
+                    install(adminAuth)
 
-                get("/admin/logs") {
-                    call.respondText(buildLogsHtml(), ContentType.Text.Html)
-                }
+                    get {
+                        call.respondText(buildAdminHtml(modelsDir), ContentType.Text.Html)
+                    }
 
-                get("/api/logs") {
-                    val logs = LogBuffer.getAll()
-                    val json = Json.encodeToString(logs)
-                    call.respondText(json, ContentType.Application.Json)
-                }
+                    get("/logs") {
+                        call.respondText(buildLogsHtml(), ContentType.Text.Html)
+                    }
 
-                post("/admin/settings") {
-                    val params = call.receiveParameters()
-                    settings.isGpuEnabled = params["is_gpu_enabled"] == "on"
-                    settings.isNpuEnabled = params["is_npu_enabled"] == "on"
-                    settings.autoStartOnBoot = params["auto_start_on_boot"] == "on"
-                    settings.serverApiKey = params["server_api_key"] ?: ""
+                    post("/settings") {
+                        val params = call.receiveParameters()
+                        settings.isGpuEnabled = params["is_gpu_enabled"] == "on"
+                        settings.isNpuEnabled = params["is_npu_enabled"] == "on"
+                        settings.autoStartOnBoot = params["auto_start_on_boot"] == "on"
+                        settings.isVisionEnabled = params["is_vision_enabled"] == "on"
+                        // The current values are never shown, so an empty field means "unchanged".
+                        if (params["clear_server_api_key"] == "on") settings.serverApiKey = ""
+                        else params["server_api_key"]?.takeIf { it.isNotEmpty() }?.let { settings.serverApiKey = it }
+                        if (params["clear_admin_password"] == "on") settings.adminPassword = ""
+                        else params["admin_password"]?.takeIf { it.isNotEmpty() }?.let { settings.adminPassword = it }
                     
-                    val maxKv = params["max_kv_tokens"]?.toIntOrNull()
-                    if (maxKv != null && maxKv > 0) {
-                        settings.maxKvTokens = maxKv
-                    }
-
-                    LogBuffer.info(TAG, "Settings saved (GPU=${settings.isGpuEnabled}, KV=${settings.maxKvTokens})")
-                    call.respondText("<script>window.location.href='/admin';</script>", ContentType.Text.Html)
-                }
-
-                post("/admin/upload_raw") {
-                    val fileName = call.request.queryParameters["filename"]
-                    val file = modelFile(modelsDir, fileName)
-                    if (file == null) {
-                        call.respondError(HttpStatusCode.BadRequest, "Invalid model file name")
-                        return@post
-                    }
-                    // Written aside first, so an interrupted upload never passes for a valid model.
-                    val partFile = File(modelsDir, "$fileName.part")
-                    try {
-                        val received = withContext(Dispatchers.IO) {
-                            partFile.outputStream().use { call.receiveChannel().copyTo(it) }
+                        val maxKv = params["max_kv_tokens"]?.toIntOrNull()
+                        if (maxKv != null && maxKv > 0) {
+                            settings.maxKvTokens = maxKv
                         }
-                        val expected = call.request.contentLength()
-                        if ((expected != null && received != expected) || !partFile.renameTo(file)) {
-                            call.respondError(HttpStatusCode.InternalServerError, "Upload incomplete")
+
+                        LogBuffer.info(TAG, "Settings saved (GPU=${settings.isGpuEnabled}, KV=${settings.maxKvTokens})")
+                        call.respondText("<script>window.location.href='/admin';</script>", ContentType.Text.Html)
+                    }
+
+                    post("/upload_raw") {
+                        val fileName = call.request.queryParameters["filename"]
+                        val file = modelFile(modelsDir, fileName)
+                        if (file == null) {
+                            call.respondError(HttpStatusCode.BadRequest, "Invalid model file name")
                             return@post
                         }
-                    } finally {
-                        partFile.delete()
-                    }
-                    LogBuffer.info(TAG, "Model uploaded: $fileName (${file.length() / (1024*1024)} MB)")
-                    call.respondText("Upload OK", ContentType.Text.Plain)
-                }
-
-                post("/admin/load_model") {
-                    val params = call.receiveParameters()
-                    val modelName = params["model_name"]
-                    if (modelName != null) {
-                        val file = modelFile(modelsDir, modelName)
-                        if (file?.exists() == true) {
-                            LogBuffer.info(TAG, "Loading model: $modelName")
-                            liteRTEngine.loadModel(file)
+                        // Written aside first, so an interrupted upload never passes for a valid model.
+                        val partFile = File(modelsDir, "$fileName.part")
+                        try {
+                            val received = withContext(Dispatchers.IO) {
+                                partFile.outputStream().use { call.receiveChannel().copyTo(it) }
+                            }
+                            val expected = call.request.contentLength()
+                            if ((expected != null && received != expected) || !partFile.renameTo(file)) {
+                                call.respondError(HttpStatusCode.InternalServerError, "Upload incomplete")
+                                return@post
+                            }
+                        } finally {
+                            partFile.delete()
                         }
+                        LogBuffer.info(TAG, "Model uploaded: $fileName (${file.length() / (1024*1024)} MB)")
+                        call.respondText("Upload OK", ContentType.Text.Plain)
                     }
-                    call.respondText("<script>window.location.href='/admin';</script>", ContentType.Text.Html)
-                }
 
-                post("/admin/unload_model") {
-                    LogBuffer.info(TAG, "Manual model unloading")
-                    liteRTEngine.unload()
-                    call.respondText("<script>window.location.href='/admin';</script>", ContentType.Text.Html)
-                }
-
-                post("/admin/delete") {
-                    val params = call.receiveParameters()
-                    val modelName = params["model_name"]
-                    if (modelName != null) {
-                        val file = modelFile(modelsDir, modelName)
-                        if (file?.exists() == true) {
-                            file.delete()
-                            LogBuffer.info(TAG, "Model deleted: $modelName")
-                            if (liteRTEngine.currentModelName == modelName) {
-                                liteRTEngine.unload()
+                    post("/load_model") {
+                        val params = call.receiveParameters()
+                        val modelName = params["model_name"]
+                        if (modelName != null) {
+                            val file = modelFile(modelsDir, modelName)
+                            if (file?.exists() == true) {
+                                LogBuffer.info(TAG, "Loading model: $modelName")
+                                liteRTEngine.loadModel(file)
                             }
                         }
+                        call.respondText("<script>window.location.href='/admin';</script>", ContentType.Text.Html)
                     }
-                    call.respondText("<script>window.location.href='/admin';</script>", ContentType.Text.Html)
+
+                    post("/unload_model") {
+                        LogBuffer.info(TAG, "Manual model unloading")
+                        liteRTEngine.unload()
+                        call.respondText("<script>window.location.href='/admin';</script>", ContentType.Text.Html)
+                    }
+
+                    post("/delete") {
+                        val params = call.receiveParameters()
+                        val modelName = params["model_name"]
+                        if (modelName != null) {
+                            val file = modelFile(modelsDir, modelName)
+                            if (file?.exists() == true) {
+                                file.delete()
+                                LogBuffer.info(TAG, "Model deleted: $modelName")
+                                if (liteRTEngine.currentModelName == modelName) {
+                                    liteRTEngine.unload()
+                                }
+                            }
+                        }
+                        call.respondText("<script>window.location.href='/admin';</script>", ContentType.Text.Html)
+                    }
+
+                    post("/restart") {
+                        LogBuffer.info(TAG, "Service restart requested via web")
+                        val intent = Intent(this@KtorServer.context, LiteRTService::class.java).apply {
+                            action = LiteRTService.ACTION_RESTART
+                        }
+                        this@KtorServer.context.startService(intent)
+                        call.respondText("<html><body style='background:#1a1a2e;color:#e0e0e0;font-family:sans-serif;text-align:center;padding:50px'><h2>Restarting...</h2><p>Reloading in 5 seconds</p><script>setTimeout(function(){window.location.href='/admin';},5000);</script></body></html>", ContentType.Text.Html)
+                    }
+                    get("/metrics") {
+                        val metrics = metricsHelper.getMetrics()
+                        val json = Json.encodeToString(metrics)
+                        call.respondText(json, ContentType.Application.Json)
+                    }
+
+                    get("/chat") {
+                        val html = this@KtorServer.context.assets.open("chat.html").use { it.readBytes() }
+                        call.respondBytes(html, ContentType.Text.Html.withCharset(Charsets.UTF_8))
+                    }
+
+                    get("/status") {
+                        call.respond(
+                            StatusResponse(liteRTEngine.currentModelName, images = liteRTEngine.supportsImages)
+                        )
+                    }
+
+                    post("/chat/completions") { chatCompletions(call, modelsDir) }
                 }
 
-                post("/admin/restart") {
-                    LogBuffer.info(TAG, "Service restart requested via web")
-                    val intent = Intent(this@KtorServer.context, LiteRTService::class.java).apply {
-                        action = LiteRTService.ACTION_RESTART
-                    }
-                    this@KtorServer.context.startService(intent)
-                    call.respondText("<html><body style='background:#1a1a2e;color:#e0e0e0;font-family:sans-serif;text-align:center;padding:50px'><h2>Restarting...</h2><p>Reloading in 5 seconds</p><script>setTimeout(function(){window.location.href='/admin';},5000);</script></body></html>", ContentType.Text.Html)
-                }
-                get("/admin/metrics") {
-                    val metrics = metricsHelper.getMetrics()
-                    val json = Json.encodeToString(metrics)
-                    call.respondText(json, ContentType.Application.Json)
+                route("/api/logs") {
+                    install(adminAuth)
+                    get { call.respond(LogBuffer.getAll()) }
                 }
 
                 // ============================================================
@@ -214,137 +243,8 @@ class KtorServer(
                 }
 
                 post("/v1/chat/completions") {
-                    if (!checkApiKey(call)) {
-                        call.respondError(HttpStatusCode.Unauthorized, "Invalid API key")
-                        return@post
-                    }
-                    try {
-                        val request = call.receive<ChatCompletionRequest>()
-                        LogBuffer.info(TAG, "Inference request: model=${request.model}, messages=${request.messages.size}, stream=${request.stream}")
-
-                        // HELPER FOR AUTO-LOADING
-                        val loadRequestedModel = suspend {
-                            val requestedModel = request.model
-                            if (requestedModel != liteRTEngine.currentModelName && requestedModel.isNotEmpty()) {
-                                val file = modelFile(modelsDir, requestedModel)
-                                if (file?.exists() == true) {
-                                    LogBuffer.info(TAG, "API auto-loading model: $requestedModel")
-                                    if (liteRTEngine.loadModel(file)) {
-                                        null // Success
-                                    } else {
-                                        LogBuffer.error(TAG, "API failed to load model: $requestedModel")
-                                        "Failed to load model $requestedModel"
-                                    }
-                                } else {
-                                    LogBuffer.error(TAG, "API requested unknown model: $requestedModel")
-                                    "Model '$requestedModel' not found on server"
-                                }
-                            } else if (liteRTEngine.currentModelName.isEmpty()) {
-                                "No model loaded"
-                            } else null
-                        }
-
-                        // NORMAL INFERENCE (Local)
-                        val prompt = request.toChatPrompt()
-
-                        if (request.stream == true) {
-                            val responseId = "chatcmpl-" + UUID.randomUUID().toString()
-                            val createdTime = System.currentTimeMillis() / 1000
-
-                            call.respondTextWriter(contentType = ContentType.Text.EventStream) {
-                                // The keep-alive ping writes from another thread: keep events whole.
-                                val lock = Any()
-                                fun send(event: String) = synchronized(lock) {
-                                    write(event)
-                                    flush()
-                                }
-
-                                val initialChunk = ChatCompletionChunk(
-                                    id = responseId,
-                                    created = createdTime,
-                                    model = request.model,
-                                    choices = listOf(ChunkChoice(index = 0, delta = Delta(role = "assistant", content = "")))
-                                )
-                                send("data: ${Json.encodeToString(initialChunk)}\n\n")
-
-                                // KEEP-ALIVE PING (Prevent client timeout during long prefill or load)
-                                val pingJob = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.IO).launch {
-                                    while (isActive) {
-                                        kotlinx.coroutines.delay(5000)
-                                        try {
-                                            send(":\n\n") // SSE comment
-                                        } catch (e: Exception) {
-                                            break
-                                        }
-                                    }
-                                }
-
-                                try {
-
-                                val error = loadRequestedModel()
-                                if (error != null) {
-                                    val errChunk = ChatCompletionChunk(id = responseId, created = createdTime, model = request.model, choices = listOf(ChunkChoice(index = 0, delta = Delta(content = "\n[Error: $error]"))))
-                                    send("data: ${Json.encodeToString(errChunk)}\n\ndata: [DONE]\n\n")
-                                    return@respondTextWriter
-                                }
-
-                                val flow = liteRTEngine.generateResponseStream(prompt)
-                                var tokenCount = 0
-                                val startTime = System.currentTimeMillis()
-
-                                flow.collect { token ->
-                                    tokenCount++
-                                    val chunk = ChatCompletionChunk(id = responseId, created = createdTime, model = request.model, choices = listOf(ChunkChoice(index = 0, delta = Delta(content = token))))
-                                    send("data: ${Json.encodeToString(chunk)}\n\n")
-                                }
-
-                                val durationMs = System.currentTimeMillis() - startTime
-                                val tps = if (durationMs > 0) String.format(java.util.Locale.US, "%.1f", (tokenCount * 1000.0) / durationMs) else "0.0"
-                                LogBuffer.info(TAG, "Benchmark: $tokenCount tokens in ${durationMs}ms ($tps tokens/sec)")
-
-                                    val finalChunk = ChatCompletionChunk(
-                                        id = responseId,
-                                        created = createdTime,
-                                        model = request.model,
-                                        choices = listOf(ChunkChoice(index = 0, delta = Delta(), finish_reason = "stop"))
-                                    )
-                                    send("data: ${Json.encodeToString(finalChunk)}\n\ndata: [DONE]\n\n")
-                                } finally {
-                                    pingJob.cancel()
-                                }
-                            }
-                        } else {
-                            val error = loadRequestedModel()
-                            if (error != null) {
-                                call.respondError(HttpStatusCode.BadRequest, error)
-                                return@post
-                            }
-                            
-                            val startTime = System.currentTimeMillis()
-                            val responseText = liteRTEngine.generateResponse(prompt)
-                            val durationMs = System.currentTimeMillis() - startTime
-                            val estimatedTokens = responseText.length / 4
-                            val tps = if (durationMs > 0) String.format(java.util.Locale.US, "%.1f", (estimatedTokens * 1000.0) / durationMs) else "0.0"
-                            LogBuffer.info(TAG, "Benchmark: ~$estimatedTokens tokens in ${durationMs}ms (~$tps tokens/sec)")
-
-                            call.respond(HttpStatusCode.OK, buildChatResponse(request.model, responseText, estimatedTokens))
-                        }
-
-                    } catch (e: Exception) {
-                        // IllegalArgumentException: invalid messages or sampling parameters.
-                        if (e is BadRequestException || e is IllegalArgumentException) {
-                            LogBuffer.warn(TAG, "Bad request: ${e.message}")
-                            call.respondError(HttpStatusCode.BadRequest, e.message ?: "Bad request")
-                        } else if (e is kotlinx.coroutines.CancellationException || (e is java.io.IOException && e.message?.contains("Broken pipe") == true)) {
-                            Log.i(TAG, "Inference cancelled by client (Broken pipe or Cancellation).")
-                        } else {
-                            Log.e(TAG, "Error /v1/chat/completions", e)
-                            LogBuffer.error(TAG, "Inference error: ${e.message}")
-                            try {
-                                call.respondError(HttpStatusCode.InternalServerError, e.localizedMessage ?: "Unknown error")
-                            } catch (ignore: Exception) {}
-                        }
-                    }
+                    if (checkApiKey(call)) chatCompletions(call, modelsDir)
+                    else call.respondError(HttpStatusCode.Unauthorized, "Invalid API key")
                 }
             }
         }.start(wait = false)
@@ -361,14 +261,170 @@ class KtorServer(
 
 
 
-    private fun buildChatResponse(model: String, content: String, completionTokens: Int = 0): ChatCompletionResponse {
-        return ChatCompletionResponse(
-            id = "chatcmpl-" + UUID.randomUUID().toString(),
-            created = System.currentTimeMillis() / 1000,
-            model = model,
-            choices = listOf(Choice(index = 0, message = Message(role = "assistant", content = content), finish_reason = "stop")),
-            usage = Usage(prompt_tokens = 0, completion_tokens = completionTokens, total_tokens = completionTokens)
+    private suspend fun chatCompletions(call: ApplicationCall, modelsDir: File) {
+        try {
+            val request = call.receive<ChatCompletionRequest>()
+            // Converted before anything is sent, so that an invalid request gets a 400.
+            val prompt = request.toChatPrompt()
+            LogBuffer.info(TAG, "Inference request: model=${request.model}, messages=${request.messages.size}, stream=${request.stream}")
+            if (request.stream == true) streamAnswer(call, request, prompt, modelsDir)
+            else sendAnswer(call, request, prompt, modelsDir)
+        } catch (e: Exception) {
+            if (e is BadRequestException || e is IllegalArgumentException) {
+                LogBuffer.warn(TAG, "Bad request: ${e.message}")
+                call.respondError(HttpStatusCode.BadRequest, e.message ?: "Bad request")
+            } else if (e is CancellationException || e is java.io.IOException) {
+                Log.i(TAG, "Inference cancelled by client.")
+            } else {
+                Log.e(TAG, "Error in chat completions", e)
+                LogBuffer.error(TAG, "Inference error: ${e.message}")
+                try {
+                    call.respondError(HttpStatusCode.InternalServerError, e.localizedMessage ?: "Unknown error")
+                } catch (ignore: Exception) {}
+            }
+        }
+    }
+
+    /** Loads the requested model if needed. Returns an error message, or null when ready. */
+    private suspend fun prepareModel(model: String, prompt: ChatPrompt, modelsDir: File): String? {
+        if (model.isNotEmpty() && model != liteRTEngine.currentModelName) {
+            val file = modelFile(modelsDir, model)
+            if (file?.exists() != true) return "Model '$model' not found on server"
+            LogBuffer.info(TAG, "API auto-loading model: $model")
+            if (!liteRTEngine.loadModel(file)) return "Failed to load model $model"
+        }
+        return when {
+            liteRTEngine.currentModelName.isEmpty() -> "No model loaded"
+            prompt.hasImages && !liteRTEngine.supportsImages ->
+                "Images are not available: enable image support in the settings and use a model that accepts images"
+            else -> null
+        }
+    }
+
+    private fun generate(request: ChatCompletionRequest, prompt: ChatPrompt) = liteRTEngine.generateResponseStream(
+        if (liteRTEngine.supportsTools) prompt else request.toChatPrompt(nativeTools = false)
+    )
+
+    private suspend fun sendAnswer(call: ApplicationCall, request: ChatCompletionRequest, prompt: ChatPrompt, modelsDir: File) {
+        val error = prepareModel(request.model, prompt, modelsDir)
+        if (error != null) {
+            call.respondError(HttpStatusCode.BadRequest, error)
+            return
+        }
+        val model = request.model.ifEmpty { liteRTEngine.currentModelName }
+        val startTime = System.currentTimeMillis()
+        val text = StringBuilder()
+        val toolCalls = mutableListOf<ToolCall>()
+        var finishReason: String? = null
+        generate(request, prompt).collect { message ->
+            text.append(message.toString())
+            message.toolCalls.mapTo(toolCalls) {
+                ToolCall(id = newCallId(), function = ToolCallFunction(it.name, it.jsonArguments().toString()))
+            }
+            finishReason = message.finishReason
+        }
+        val tokens = text.length / 4
+        logSpeed(tokens, startTime)
+        call.respond(
+            ChatCompletionResponse(
+                id = "chatcmpl-" + UUID.randomUUID(),
+                created = System.currentTimeMillis() / 1000,
+                model = model,
+                choices = listOf(
+                    Choice(
+                        index = 0,
+                        message = Message("assistant", text.toString(), toolCalls.ifEmpty { null }),
+                        finish_reason = openAiFinishReason(finishReason, toolCalls.isNotEmpty())
+                    )
+                ),
+                usage = Usage(prompt_tokens = 0, completion_tokens = tokens, total_tokens = tokens)
+            )
         )
+    }
+
+    private suspend fun streamAnswer(call: ApplicationCall, request: ChatCompletionRequest, prompt: ChatPrompt, modelsDir: File) {
+        val responseId = "chatcmpl-" + UUID.randomUUID()
+        val createdTime = System.currentTimeMillis() / 1000
+        val model = request.model.ifEmpty { liteRTEngine.currentModelName }
+
+        call.respondTextWriter(contentType = ContentType.Text.EventStream) {
+            // The keep-alive ping writes from another thread: keep events whole.
+            val lock = Any()
+            fun send(event: String) = synchronized(lock) {
+                write(event)
+                flush()
+            }
+            fun sendChunk(delta: Delta, finishReason: String? = null) {
+                val chunk = ChatCompletionChunk(
+                    id = responseId, created = createdTime, model = model,
+                    choices = listOf(ChunkChoice(index = 0, delta = delta, finish_reason = finishReason))
+                )
+                send("data: ${json.encodeToString(chunk)}\n\n")
+            }
+
+            sendChunk(Delta(role = "assistant", content = ""))
+            // Prevents client timeouts during a long prefill or model load.
+            val pingJob = CoroutineScope(Dispatchers.IO).launch {
+                while (isActive) {
+                    delay(5000)
+                    try {
+                        send(":\n\n") // SSE comment
+                    } catch (e: Exception) {
+                        break
+                    }
+                }
+            }
+            try {
+                var error = prepareModel(request.model, prompt, modelsDir)
+                if (error == null) {
+                    var tokenCount = 0
+                    var callCount = 0
+                    var finishReason: String? = null
+                    val startTime = System.currentTimeMillis()
+                    try {
+                        generate(request, prompt).collect { message ->
+                            finishReason = message.finishReason
+                            val text = message.toString()
+                            if (text.isNotEmpty()) {
+                                tokenCount++
+                                sendChunk(Delta(content = text))
+                            }
+                            for (toolCall in message.toolCalls) {
+                                val function = ToolCallFunctionChunk(toolCall.name, toolCall.jsonArguments().toString())
+                                sendChunk(Delta(tool_calls = listOf(ToolCallChunk(callCount++, newCallId(), function = function))))
+                            }
+                        }
+                        logSpeed(tokenCount, startTime)
+                        sendChunk(Delta(), openAiFinishReason(finishReason, callCount > 0))
+                    } catch (e: Exception) {
+                        if (e is CancellationException || e is java.io.IOException) throw e
+                        Log.e(TAG, "Error while streaming", e)
+                        error = e.message ?: "Unknown error"
+                    }
+                }
+                if (error != null) {
+                    LogBuffer.error(TAG, "Inference error: $error")
+                    sendChunk(Delta(content = "\n[Error: $error]"), "error")
+                }
+                send("data: [DONE]\n\n")
+            } finally {
+                pingJob.cancel()
+            }
+        }
+    }
+
+    private fun newCallId() = "call_" + UUID.randomUUID()
+
+    private fun openAiFinishReason(reason: String?, hasToolCalls: Boolean) = when {
+        hasToolCalls -> "tool_calls"
+        reason == "max_tokens" -> "length"
+        else -> "stop"
+    }
+
+    private fun logSpeed(tokens: Int, startTime: Long) {
+        val durationMs = (System.currentTimeMillis() - startTime).coerceAtLeast(1)
+        val tps = String.format(java.util.Locale.US, "%.1f", tokens * 1000.0 / durationMs)
+        LogBuffer.info(TAG, "Benchmark: ~$tokens tokens in ${durationMs}ms (~$tps tokens/sec)")
     }
 
     private suspend fun ApplicationCall.respondError(status: HttpStatusCode, message: String) =
@@ -459,6 +515,7 @@ input[type="checkbox"]{margin-right:6px}
 <h1>Pix-IA</h1>
 <div class="nav">
     <a href="/admin">Admin</a>
+    <a href="/admin/chat">Chat</a>
     <a href="/admin/logs">Logs</a>
 </div>
 
@@ -482,10 +539,16 @@ input[type="checkbox"]{margin-right:6px}
                 <label><input type="checkbox" name="is_gpu_enabled" ${if(settings.isGpuEnabled) "checked" else ""}> GPU (GpuDelegate)</label>
                 <label><input type="checkbox" name="is_npu_enabled" ${if(settings.isNpuEnabled) "checked" else ""}> NPU (NnApiDelegate)</label>
                 <label><input type="checkbox" name="auto_start_on_boot" ${if(settings.autoStartOnBoot) "checked" else ""}> Auto-start on boot</label>
+                <label><input type="checkbox" name="is_vision_enabled" ${if(settings.isVisionEnabled) "checked" else ""}> Image support (uses more RAM)</label>
+                <p class="text-muted">Unload and load the model again to apply hardware changes.</p>
             </div>
             <div>
                 <label>Server API Key (Bearer token)</label>
-                <input type="password" name="server_api_key" value="${settings.serverApiKey}" placeholder="Leave empty = no auth">
+                <input type="password" name="server_api_key" autocomplete="new-password" placeholder="${if (settings.serverApiKey.isEmpty()) "Not set = no auth" else "Set - leave empty to keep it"}">
+                <label><input type="checkbox" name="clear_server_api_key"> Remove the API key</label>
+                <label>Admin password (to open this page from another device)</label>
+                <input type="password" name="admin_password" autocomplete="new-password" placeholder="${if (settings.adminPassword.isEmpty()) "Not set = this phone only" else "Set - leave empty to keep it"}">
+                <label><input type="checkbox" name="clear_admin_password"> Remove the password (this phone only)</label>
                 <label>Max KV Cache Tokens (Reduce if OOM/Crashes)</label>
                 <input type="number" name="max_kv_tokens" value="${settings.maxKvTokens}" placeholder="4096" style="width:100%;padding:7px;background:#374151;border:1px solid #4b5563;border-radius:4px;color:#f3f4f6;font-size:13px">
             </div>
@@ -606,6 +669,7 @@ h1{font-family:-apple-system,sans-serif;color:#f3f4f6;margin-bottom:8px;font-siz
 <h1>Logs (${logs.size})</h1>
 <div class="nav">
     <a href="/admin">Admin</a>
+    <a href="/admin/chat">Chat</a>
     <a href="/admin/logs">Logs</a>
 </div>
 <div class="controls">

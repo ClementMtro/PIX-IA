@@ -15,6 +15,8 @@ Built in Kotlin with **Ktor**, this application turns any compatible Android dev
 
 - **🧠 Local LLM Inference:** Run `.tflite` / `.litertlm` models directly on the device using the CPU, GPU, or NPU.
 - **🌐 REST API:** Exposes OpenAI-compatible `/v1/chat/completions` endpoints.
+- **💬 Built-in Chat:** Talk to the model from the app or a browser, with images for models that accept them.
+- **🔧 Tool Calling:** OpenAI-style `tools`, for models that support function calling.
 - **🛠️ Built-in Web Admin Panel:** Manage models, upload `.tflite` files directly from your browser, and monitor hardware metrics.
 - **📊 Real-time Monitoring:** Tracks RAM usage and device temperature to prevent thermal throttling.
 - **⚙️ Dynamic Parameters:** Supports modifying `temperature`, `top_k`, `top_p`, `max_tokens`, and system prompts per request.
@@ -25,10 +27,11 @@ Built in Kotlin with **Ktor**, this application turns any compatible Android dev
 ## 📸 Web Administration Panel
 
 The server runs a local web interface accessible via browser on your network (e.g., `http://<ANDROID_IP>:3000/admin`).
-From the dashboard, you can:
+To open it from another device, first set an admin password in the app, then log in with any user name. From the dashboard, you can:
 1. Upload Base Models (`.tflite`).
 2. Manage active inferences.
 3. Restart the background service.
+4. Chat with the loaded model.
 
 ---
 
@@ -76,7 +79,7 @@ curl -X POST http://<ANDROID_IP>:3000/v1/chat/completions \
   }'
 ```
 
-`model` is optional: without it, the currently loaded model answers. The last message must come from the user.
+`model` is optional: without it, the currently loaded model answers. The last message must come from the user or a tool. `content` can be a string or a list of `text` and `image_url` parts; images must be base64 data URLs, and image support must be enabled in the settings.
 
 ---
 
@@ -84,9 +87,9 @@ curl -X POST http://<ANDROID_IP>:3000/v1/chat/completions \
 
 This application is designed as a **Homelab / Hobby project** to be run on a trusted local network. 
 
-**Important:** The Web Administration Panel (`/admin`) is **not authenticated**. Anyone on your local network can access it, upload models, or restart the service. 
+**Important:** The Web Administration Panel (`/admin`) only opens from the app itself until you set an admin password. The API (`/v1`) is open to your whole network until you set an API key. Traffic is plain HTTP: anyone able to spy on the network can read both. 
 
-If you plan to expose this API Server to the public internet or an untrusted network, **DO NOT** expose port `3000` directly. It is highly recommended to place the application behind a secure reverse proxy (like **Nginx**, **Caddy**, or **Traefik**), configure SSL/TLS, and add Basic Authentication (or Authelia) to protect the `/admin` routes.
+If you plan to expose this API Server to the public internet or an untrusted network, **DO NOT** expose port `3000` directly. It is highly recommended to place the application behind a secure reverse proxy (like **Nginx**, **Caddy**, or **Traefik**) and configure SSL/TLS.
 
 ---
 

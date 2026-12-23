@@ -8,6 +8,7 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.webkit.CookieManager
 import android.webkit.ValueCallback
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
@@ -16,6 +17,8 @@ import android.webkit.WebViewClient
 import androidx.activity.ComponentActivity
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.contract.ActivityResultContracts
+import com.pixia.litertserver.ktor.APP_COOKIE
+import com.pixia.litertserver.ktor.appToken
 
 /**
  * MainActivity: WebView pointing to the local admin server (http://localhost:3000/admin).
@@ -79,6 +82,10 @@ class MainActivity : ComponentActivity() {
             }
         })
 
+        CookieManager.getInstance().setCookie(
+            "http://localhost:3000", "$APP_COOKIE=$appToken; Path=/; HttpOnly; SameSite=Strict"
+        )
+
         // Wait for the server to be ready before loading the page
         loadAdminWithRetry(0)
     }
@@ -100,6 +107,7 @@ class MainActivity : ComponentActivity() {
                 Thread {
                     try {
                         val conn = url.openConnection() as java.net.HttpURLConnection
+                        conn.setRequestProperty("Cookie", "$APP_COOKIE=$appToken")
                         conn.connectTimeout = 500
                         conn.readTimeout = 500
                         val code = conn.responseCode

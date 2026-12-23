@@ -1,25 +1,36 @@
 package com.pixia.litertserver.ktor
 
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.JsonElement
 
 @Serializable
 data class ChatCompletionRequest(
     val model: String = "",
-    val messages: List<Message>,
+    val messages: List<RequestMessage>,
     val temperature: Float? = null,
     val top_p: Float? = null,
     val top_k: Int? = null,
     val max_tokens: Int? = null,
     val stream: Boolean? = false,
-    val tools: List<Tool>? = null
+    val tools: List<Tool>? = null,
+    val tool_choice: JsonElement? = null
+)
+
+@Serializable
+data class RequestMessage(
+    val role: String,
+    /** A string, or a list of text and image parts. */
+    val content: JsonElement? = null,
+    val tool_calls: List<ToolCall>? = null,
+    val tool_call_id: String? = null,
+    val name: String? = null
 )
 
 @Serializable
 data class Message(
     val role: String,
     val content: String? = null,
-    val tool_calls: List<ToolCall>? = null,
-    val tool_call_id: String? = null
+    val tool_calls: List<ToolCall>? = null
 )
 
 @Serializable
@@ -122,4 +133,10 @@ data class ModelData(
     val `object`: String = "model",
     val created: Long,
     val owned_by: String = "pixia-litert"
+)
+
+@Serializable
+data class StatusResponse(
+    val model: String,
+    val images: Boolean
 )

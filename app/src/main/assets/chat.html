@@ -1,0 +1,226 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Pix-IA Chat</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+*{box-sizing:border-box;margin:0;padding:0}
+body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;background:#111827;color:#d1d5db;font-size:15px;height:100vh;height:100dvh;display:flex;flex-direction:column;max-width:900px;margin:auto}
+header{display:flex;align-items:center;gap:8px;padding:12px 16px;border-bottom:1px solid #374151}
+header a{color:#60a5fa;text-decoration:none;padding:5px 10px;border:1px solid #374151;border-radius:4px;font-size:13px}
+#model{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:#9ca3af;font-size:13px}
+button{padding:8px 14px;border:none;border-radius:6px;cursor:pointer;font-size:14px;font-weight:500;background:#4b5563;color:#fff}
+button:disabled{opacity:.5;cursor:default}
+#send{background:#2563eb}
+#send.stop{background:#dc2626}
+#messages{flex:1;overflow-y:auto;padding:16px;display:flex;flex-direction:column;gap:10px}
+.msg{max-width:85%;padding:10px 12px;border-radius:10px;white-space:pre-wrap;overflow-wrap:anywhere;line-height:1.45}
+.user{align-self:flex-end;background:#1d4ed8;color:#fff}
+.assistant{align-self:flex-start;background:#1f2937;border:1px solid #374151}
+.error{align-self:center;color:#f87171;font-size:13px}
+.msg img{display:block;max-width:100%;max-height:240px;border-radius:6px;margin-bottom:6px}
+#empty{margin:auto;color:#9ca3af;text-align:center}
+#preview{display:flex;align-items:center;gap:8px;padding:8px 16px 0}
+#preview[hidden]{display:none}
+#preview img{height:56px;border-radius:6px}
+form{display:flex;gap:8px;align-items:flex-end;padding:12px 16px}
+textarea{flex:1;min-width:0;resize:none;max-height:140px;padding:9px;background:#374151;border:1px solid #4b5563;border-radius:6px;color:#f3f4f6;font:inherit}
+</style>
+</head>
+<body>
+<header>
+    <a href="/admin">Admin</a>
+    <span id="model">Loading...</span>
+    <button id="new" type="button">New chat</button>
+</header>
+<main id="messages" aria-live="polite"></main>
+<div id="preview" hidden><img id="previewImg" alt="Attached image"><button id="removeImage" type="button">Remove</button></div>
+<form id="form">
+    <input type="file" id="file" accept="image/*" hidden>
+    <button id="attach" type="button" hidden>Image</button>
+    <textarea id="input" rows="1" placeholder="Message" aria-label="Message"></textarea>
+    <button id="send">Send</button>
+</form>
+<script>
+const $ = id => document.getElementById(id);
+const STORE = 'pixia_chat';
+// [{role, content, image?}], image being a data URL
+let history = [];
+let image = null;
+let running = null; // AbortController of the answer being streamed
+
+try { history = JSON.parse(localStorage.getItem(STORE)) || []; } catch (e) {}
+
+function save() {
+    // Images can exceed the storage quota: the chat then only lasts until the page is closed.
+    try { localStorage.setItem(STORE, JSON.stringify(history)); } catch (e) { localStorage.removeItem(STORE); }
+}
+function scrollDown() { $('messages').scrollTop = $('messages').scrollHeight; }
+function addBubble(kind, text, img) {
+    $('empty')?.remove();
+    const div = document.createElement('div');
+    div.className = 'msg ' + kind;
+    if (img) {
+        const el = document.createElement('img');
+        el.src = img;
+        el.alt = 'Attached image';
+        div.append(el);
+    }
+    div.append(text);
+    $('messages').append(div);
+    scrollDown();
+    return div;
+}
+function render() {
+    $('messages').textContent = '';
+    if (!history.length) {
+        const p = document.createElement('p');
+        p.id = 'empty';
+        p.textContent = 'Ask something to start chatting.';
+        $('messages').append(p);
+    }
+    for (const m of history) addBubble(m.role, m.content, m.image);
+}
+function setImage(url) {
+    image = url;
+    $('preview').hidden = !url;
+    if (url) $('previewImg').src = url; else $('previewImg').removeAttribute('src');
+    $('file').value = '';
+}
+function setRunning(controller) {
+    running = controller;
+    $('send').textContent = controller ? 'Stop' : 'Send';
+    $('send').classList.toggle('stop', !!controller);
+    $('new').disabled = !!controller;
+}
+function resize() {
+    $('input').style.height = 'auto';
+    $('input').style.height = $('input').scrollHeight + 2 + 'px';
+}
+async function loadStatus() {
+    try {
+        const s = await (await fetch('/admin/status')).json();
+        $('model').textContent = s.model || 'No model loaded: load one in Admin';
+        $('attach').hidden = !s.images;
+    } catch (e) { $('model').textContent = 'Server unreachable'; }
+}
+function toApi(m) {
+    if (!m.image) return { role: m.role, content: m.content };
+    const parts = [{ type: 'image_url', image_url: { url: m.image } }];
+    if (m.content) parts.push({ type: 'text', text: m.content });
+    return { role: m.role, content: parts };
+}
+async function send() {
+    const text = $('input').value.trim();
+    if (!text && !image) return;
+    const message = { role: 'user', content: text };
+    if (image) message.image = image;
+    history.push(message);
+    const userBubble = addBubble('user', text, image);
+    $('input').value = '';
+    resize();
+    setImage(null);
+
+    const controller = new AbortController();
+    setRunning(controller);
+    const bubble = addBubble('assistant', '...');
+    let answer = '', error = null, done = false;
+    try {
+        const response = await fetch('/admin/chat/completions', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ stream: true, messages: history.map(toApi) }),
+            signal: controller.signal
+        });
+        if (!response.ok) {
+            const body = await response.text();
+            try { error = JSON.parse(body).error; } catch (e) { error = body; }
+            throw new Error(error || 'Error ' + response.status);
+        }
+        const reader = response.body.getReader();
+        const decoder = new TextDecoder();
+        let buffer = '';
+        while (!done) {
+            const { value, done: closed } = await reader.read();
+            if (closed) break;
+            buffer += decoder.decode(value, { stream: true });
+            const events = buffer.split('\n\n');
+            buffer = events.pop();
+            for (const event of events) {
+                if (!event.startsWith('data: ')) continue; // keep-alive
+                const data = event.slice(6);
+                if (data === '[DONE]') { done = true; break; }
+                const choice = JSON.parse(data).choices[0];
+                const chunk = choice.delta.content || '';
+                if (choice.finish_reason === 'error') throw new Error(chunk.trim().replace(/^\[Error: |\]$/g, ''));
+                if (!chunk) continue;
+                const box = $('messages');
+                const atBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 60;
+                answer += chunk;
+                bubble.textContent = answer;
+                if (atBottom) scrollDown();
+            }
+        }
+        if (!done) throw new Error('The connection was interrupted');
+        if (!answer) throw new Error('The model returned an empty answer');
+    } catch (e) {
+        if (e.name !== 'AbortError') error = e.message;
+    }
+    if (answer) {
+        history.push({ role: 'assistant', content: answer });
+    } else {
+        // Nothing was answered: give the message back so that it can be sent again.
+        history.pop();
+        userBubble.remove();
+        bubble.remove();
+        if (!$('input').value) { $('input').value = text; resize(); }
+        if (message.image && !image) setImage(message.image);
+    }
+    if (error) addBubble('error', error);
+    save();
+    setRunning(null);
+    loadStatus();
+}
+
+$('form').addEventListener('submit', e => {
+    e.preventDefault();
+    if (running) running.abort(); else send();
+});
+$('input').addEventListener('input', resize);
+$('input').addEventListener('keydown', e => {
+    if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
+        e.preventDefault();
+        if (!running) send();
+    }
+});
+$('new').addEventListener('click', () => {
+    if (history.length && !confirm('Delete this conversation?')) return;
+    history = [];
+    save();
+    render();
+});
+$('attach').addEventListener('click', () => $('file').click());
+$('removeImage').addEventListener('click', () => setImage(null));
+$('file').addEventListener('change', async () => {
+    const file = $('file').files[0];
+    if (!file) return;
+    try {
+        // Reduced and converted to JPEG: photos are too large and not all formats are supported.
+        const bitmap = await createImageBitmap(file);
+        const scale = Math.min(1, 1024 / Math.max(bitmap.width, bitmap.height));
+        const canvas = document.createElement('canvas');
+        canvas.width = Math.max(1, Math.round(bitmap.width * scale));
+        canvas.height = Math.max(1, Math.round(bitmap.height * scale));
+        canvas.getContext('2d').drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+        setImage(canvas.toDataURL('image/jpeg', 0.85));
+    } catch (e) {
+        setImage(null);
+        addBubble('error', 'This image cannot be read.');
+    }
+});
+render();
+loadStatus();
+</script>
+</body>
+</html>

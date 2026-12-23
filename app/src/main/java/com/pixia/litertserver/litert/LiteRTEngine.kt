@@ -3,6 +3,8 @@ package com.pixia.litertserver.litert
 import android.content.Context
 import android.util.Log
 import com.google.ai.edge.litertlm.*
+import com.google.gson.Gson
+import com.google.gson.JsonObject
 import com.pixia.litertserver.LogBuffer
 import com.pixia.litertserver.SettingsManager
 import kotlinx.coroutines.CancellationException
@@ -20,6 +22,8 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import java.io.File
+
+fun ToolCall.jsonArguments(): JsonObject = Gson().toJsonTree(arguments).asJsonObject
 
 class LiteRTEngine(private val context: Context) {
 
@@ -39,8 +43,16 @@ class LiteRTEngine(private val context: Context) {
     var isBusy: Boolean = false
         private set
 
+    @Volatile
+    var supportsTools: Boolean = false
+        private set
+
+    @Volatile
+    var supportsImages: Boolean = false
+        private set
+
     // Last finished conversation, kept open so its next turn does not re-read the whole history.
-    private class Session(val conversation: Conversation, val prompt: ChatPrompt, val answer: String)
+    private class Session(val conversation: Conversation, val prompt: ChatPrompt, val answer: ChatTurn)
     private var session: Session? = null
 
     @Volatile
@@ -75,6 +87,8 @@ class LiteRTEngine(private val context: Context) {
                 }
                 LogBuffer.info(TAG, "Backend: ${backend.name}")
 
+                val capabilities = readCapabilities(modelFile)
+                val useVision = capabilities.vision && settings.isVisionEnabled
                 protectFromLMKD()
 
                 val newEngine = Engine(
@@ -82,12 +96,20 @@ class LiteRTEngine(private val context: Context) {
                         modelPath = modelFile.absolutePath,
                         backend = backend,
                         maxNumTokens = settings.maxKvTokens,
-                        speculativeDecodingConfig = speculativeDecoding(modelFile)
+                        visionBackend = when {
+                            !useVision -> null
+                            settings.isGpuEnabled || settings.isNpuEnabled -> Backend.GPU()
+                            else -> Backend.CPU()
+                        },
+                        speculativeDecodingConfig =
+                            if (capabilities.drafter) SpeculativeDecodingConfig(SpeculativeDecodingMode.ADAPTIVE) else null
                     )
                 )
                 newEngine.initialize()
                 engine = newEngine
                 activeLoraFile = loraFile
+                supportsTools = capabilities.tools
+                supportsImages = useVision
                 currentModelName = modelFile.name
                 settings.lastLoadedModel = modelFile.name
 
@@ -102,10 +124,11 @@ class LiteRTEngine(private val context: Context) {
     }
 
     /**
-     * Streams the answer to the last message of [prompt]. Requests are served one at a time,
+     * Streams the answer to the last turn of [prompt], as text chunks and tool calls ending with a
+     * message that has a finish reason. Requests are served one at a time,
      * each limited to 5 minutes.
      */
-    fun generateResponseStream(prompt: ChatPrompt): Flow<String> = flow {
+    fun generateResponseStream(prompt: ChatPrompt): Flow<Message> = flow {
         engineMutex.withLock {
             val currentEngine = engine ?: throw IllegalStateException("Model not loaded")
             LogBuffer.info(TAG, "Inference started")
@@ -119,7 +142,9 @@ class LiteRTEngine(private val context: Context) {
                 conversation = reused ?: currentEngine.createConversation(
                     ConversationConfig(
                         systemInstruction = prompt.system?.let { Contents.of(it) },
-                        initialMessages = prompt.history,
+                        initialMessages = prompt.turns.dropLast(1).map { it.toMessage() },
+                        tools = prompt.toolProviders(),
+                        automaticToolCalling = false,
                         // The NPU backend does not support custom sampling.
                         samplerConfig = prompt.sampler.takeUnless { settings.isNpuEnabled },
                         loraConfig = activeLoraFile?.let { LoraConfig(loraPath = it.absolutePath) },
@@ -128,20 +153,22 @@ class LiteRTEngine(private val context: Context) {
                 )
                 activeConversation = conversation
                 val answer = StringBuilder()
+                val calls = mutableListOf<ToolCall>()
                 var finishReason: String? = null
                 withTimeout(300_000L) {
                     // Unlimited: the library silently drops chunks when its buffer is full.
-                    conversation.sendMessageStream(prompt.last).buffer(UNLIMITED).collect { message ->
+                    conversation.sendMessageStream(prompt.turns.last().toMessage()).buffer(UNLIMITED).collect { message ->
                         finishReason = message.finishReason
-                        val text = message.toString()
-                        if (text.isNotEmpty()) {
-                            answer.append(text)
-                            emit(text)
-                        }
+                        answer.append(message.toString())
+                        calls += message.toolCalls
+                        emit(message)
                     }
                 }
                 // Any other reason means it was cut short, e.g. by a full context window.
-                if (finishReason == "stop") session = Session(conversation, prompt, answer.toString())
+                if (finishReason == "stop") {
+                    val turn = ChatTurn(Role.MODEL, answer.toString(), calls = calls.map { it.name to it.jsonArguments() })
+                    session = Session(conversation, prompt, turn)
+                }
             } catch (e: TimeoutCancellationException) {
                 throw IllegalStateException("Inference timed out after 5 minutes", e)
             } catch (e: CancellationException) {
@@ -164,12 +191,6 @@ class LiteRTEngine(private val context: Context) {
         }
     }.flowOn(Dispatchers.IO)
 
-    suspend fun generateResponse(prompt: ChatPrompt): String {
-        val stringBuilder = StringBuilder()
-        generateResponseStream(prompt).collect { stringBuilder.append(it) }
-        return stringBuilder.toString()
-    }
-
     /** Cancels the running inference, if any, then frees the model. */
     suspend fun unload() = withContext(Dispatchers.IO) {
         try {
@@ -180,16 +201,23 @@ class LiteRTEngine(private val context: Context) {
         engineMutex.withLock { closeEngine() }
     }
 
-    /** Faster generation with identical output, for models that ship a drafter. */
-    private fun speculativeDecoding(modelFile: File): SpeculativeDecodingConfig? = try {
-        val supported = ModelInfo.from(modelFile.absolutePath).use {
-            it is ModelInfo.Llm && it.hasSpeculativeDecodingSupport()
+    /** [drafter]: enables speculative decoding, faster with identical output. */
+    private class Capabilities(val drafter: Boolean, val tools: Boolean, val vision: Boolean)
+
+    private fun readCapabilities(modelFile: File): Capabilities = try {
+        ModelInfo.from(modelFile.absolutePath).use { info ->
+            val llm = info as? ModelInfo.Llm
+            Capabilities(
+                drafter = llm?.hasSpeculativeDecodingSupport() == true,
+                tools = llm?.supportsFunctionCalling() == true,
+                vision = info.inputModalities().vision
+            )
         }
-        LogBuffer.info(TAG, "Speculative decoding supported: $supported")
-        if (supported) SpeculativeDecodingConfig(SpeculativeDecodingMode.ADAPTIVE) else null
     } catch (e: Exception) {
         Log.w(TAG, "Unable to read the model info", e)
-        null
+        Capabilities(drafter = false, tools = false, vision = false)
+    }.also {
+        LogBuffer.info(TAG, "Model supports: speculative decoding=${it.drafter}, tools=${it.tools}, images=${it.vision}")
     }
 
     private fun closeEngine() {
@@ -199,6 +227,8 @@ class LiteRTEngine(private val context: Context) {
         engine = null
         activeLoraFile = null
         currentModelName = ""
+        supportsTools = false
+        supportsImages = false
         oldEngine.close()
         LogBuffer.info(TAG, "Model unloaded from memory")
     }

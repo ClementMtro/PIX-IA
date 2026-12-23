@@ -16,9 +16,8 @@
 
     <application
         android:allowBackup="true"
-        android:icon="@android:drawable/sym_def_app_icon"
+        android:icon="@mipmap/ic_launcher"
         android:label="Pix-IA"
-        android:roundIcon="@android:drawable/sym_def_app_icon"
         android:supportsRtl="true"
         android:theme="@android:style/Theme.DeviceDefault.NoActionBar"
         android:largeHeap="true"
@@ -43,7 +42,7 @@
 
         <service
             android:name=".LiteRTService"
-            android:exported="true"
+            android:exported="false"
             android:foregroundServiceType="specialUse" />
 
         <receiver
